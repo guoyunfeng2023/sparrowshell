@@ -1,6 +1,6 @@
 {
   "name": "sparrowshell-desktop",
-  "version": "1.0.11",
+  "version": "1.0.17",
   "private": true,
   "type": "module",
   "scripts": {

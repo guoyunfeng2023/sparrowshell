@@ -4687,7 +4687,7 @@ dependencies = [
 
 [[package]]
 name = "sparrowshell-desktop"
-version = "1.0.11"
+version = "1.0.17"
 dependencies = [
  "async-trait",
  "chrono",

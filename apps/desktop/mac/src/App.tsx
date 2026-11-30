@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, PointerEvent, ReactNode } from 'react';
 import { Bell, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, Globe2, Languages, Moon, MoreHorizontal, PanelLeftClose, PanelRightClose, Play, Plus, RefreshCw, Search, Server, Settings2, ShieldCheck, Sun, TerminalSquare, Trash2, X, XCircle } from 'lucide-react';
 import { desktop, isDesktop } from './ipc/client';
@@ -27,6 +27,29 @@ import type { AccountStatus, AiContextData, CatalogSnapshot, ConnectResult, Fold
 const emptyServer: ServerInput = { id: null, folderId: null, name: '', host: '', port: 22, username: '', authType: 'password', privateKeyPathHint: null, jumpServerId: null };
 const defaults: Preferences = { theme: 'dark', locale: 'zh', terminalFontFamily: 'SFMono-Regular, Menlo, monospace', terminalFontSize: 13, terminalCompletionEnabled: true, aiMaxSteps: DEFAULT_DYNAMIC_AGENT_STEPS };
 const preferencesStorageKey = import.meta.env.DEV ? 'sparrowshell.desktop.development.preferences' : 'sparrowshell.desktop.preferences';
+
+interface CatalogMenuAnchor { x: number; y: number; alignRight?: boolean }
+
+function CatalogViewportMenu({ anchor, className, label, children }: { anchor: CatalogMenuAnchor; className: string; label: string; children: ReactNode }) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState({ left: anchor.x, top: anchor.y, visible: false });
+  useLayoutEffect(() => {
+    const updatePosition = () => {
+      const menu = menuRef.current;
+      if (!menu) return;
+      const width = menu.offsetWidth;
+      const height = menu.offsetHeight;
+      const requestedLeft = anchor.alignRight ? anchor.x - width : anchor.x;
+      const left = Math.max(8, Math.min(requestedLeft, window.innerWidth - width - 8));
+      const top = Math.max(8, Math.min(anchor.y, window.innerHeight - height - 8));
+      setPosition((current) => current.left === left && current.top === top && current.visible ? current : { left, top, visible: true });
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    return () => window.removeEventListener('resize', updatePosition);
+  }, [anchor]);
+  return <div ref={menuRef} className={`${className} catalog-viewport-menu`} role="menu" aria-label={label} style={{ left: position.left, top: position.top, visibility: position.visible ? 'visible' : 'hidden' }}>{children}</div>;
+}
 
 function Modal({ title, children, onClose }: { title: string; children: ReactNode; onClose: () => void }) {
   return <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label={title}>
@@ -132,6 +155,8 @@ export default function App() {
   const [aiPanelHeight, setAiPanelHeight] = useState(320);
   const [aiPanelResizing, setAiPanelResizing] = useState(false);
   const centerPanel = useRef<HTMLElement>(null);
+  const terminalTabsShell = useRef<HTMLDivElement>(null);
+  const terminalTabs = useRef<HTMLDivElement>(null);
   const aiPanelDrag = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(null);
   const [modal, setModal] = useState<'server' | 'folder' | 'settings' | 'account' | 'automation' | null>(null);
   const [settingsTab, setSettingsTab] = useState<'appearance' | 'about'>('appearance');
@@ -140,7 +165,9 @@ export default function App() {
   const [folderEditing, setFolderEditing] = useState<FolderRecord | null>(null);
   const [folderName, setFolderName] = useState('');
   const [folderMenu, setFolderMenu] = useState<string | null>(null);
+  const [folderMenuAnchor, setFolderMenuAnchor] = useState<CatalogMenuAnchor | null>(null);
   const [serverMenu, setServerMenu] = useState<string | null>(null);
+  const [serverMenuAnchor, setServerMenuAnchor] = useState<CatalogMenuAnchor | null>(null);
   const [catalogMenu, setCatalogMenu] = useState<{ x: number; y: number } | null>(null);
   const [catalogDeleteTarget, setCatalogDeleteTarget] = useState<{ kind: 'server'; server: ServerRecord } | { kind: 'folder'; folder: FolderRecord; subfolderCount: number; serverCount: number } | null>(null);
   const [catalogDeleting, setCatalogDeleting] = useState(false);
@@ -153,6 +180,8 @@ export default function App() {
   const [catalogSaving, setCatalogSaving] = useState(false);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [hiddenTabCount, setHiddenTabCount] = useState(0);
+  const [tabOverflowOpen, setTabOverflowOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [error, setError] = useState('');
   const [accountStatus, setAccountStatus] = useState<AccountStatus>({ state: 'signed_out' });
@@ -173,6 +202,42 @@ export default function App() {
   const connected = session?.state === 'connected';
   const busy = activeTab?.busy ?? false;
   const hostKey = activeTab?.hostKey ?? null;
+  useEffect(() => {
+    terminalTabs.current?.querySelector<HTMLElement>('.terminal-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeTabId]);
+  useEffect(() => {
+    const list = terminalTabs.current;
+    if (!list) return;
+    const updateOverflow = () => {
+      if (list.scrollWidth <= list.clientWidth + 1) {
+        setHiddenTabCount(0);
+        setTabOverflowOpen(false);
+        return;
+      }
+      const visible = list.getBoundingClientRect();
+      const hidden = Array.from(list.querySelectorAll<HTMLElement>('.terminal-tab')).filter((element) => {
+        const bounds = element.getBoundingClientRect();
+        return bounds.left < visible.left - 1 || bounds.right > visible.right + 1;
+      }).length;
+      setHiddenTabCount(hidden);
+    };
+    updateOverflow();
+    const observer = new ResizeObserver(updateOverflow);
+    observer.observe(list);
+    list.querySelectorAll('.terminal-tab').forEach((element) => observer.observe(element));
+    list.addEventListener('scroll', updateOverflow, { passive: true });
+    return () => { observer.disconnect(); list.removeEventListener('scroll', updateOverflow); };
+  }, [tabs.length, catalog.servers]);
+  useEffect(() => {
+    if (!tabOverflowOpen) return;
+    const dismiss = (event: Event) => {
+      if (event.target instanceof Node && !terminalTabsShell.current?.contains(event.target)) setTabOverflowOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setTabOverflowOpen(false); };
+    document.addEventListener('pointerdown', dismiss);
+    window.addEventListener('keydown', escape);
+    return () => { document.removeEventListener('pointerdown', dismiss); window.removeEventListener('keydown', escape); };
+  }, [tabOverflowOpen]);
 
   const refresh = async () => {
     const next = await desktop.catalog();
@@ -523,11 +588,11 @@ export default function App() {
     const serverConnected = tab?.session?.state === 'connected';
     return <div key={server.id} className={`catalog-drag-row${catalogDragPreview?.kind === 'server' && catalogDragPreview.id === server.id ? ' catalog-drag-source' : ''}`} data-catalog-server-id={server.id} data-catalog-draggable={catalogDragEnabled}
       onPointerDown={(event) => startCatalogDrag({ kind: 'server', id: server.id }, event)} onPointerMove={updateCatalogDrag} onPointerUp={endCatalogDrag} onPointerCancel={finishCatalogDrag}
-      onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelectedId(server.id); setFolderMenu(null); setServerMenu(server.id); }}>
-      <ServerRow server={server} depth={depth} selected={selectedId === server.id} connected={serverConnected} busy={tab?.busy ?? false} menuOpen={serverMenu === server.id} t={t}
+      onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelectedId(server.id); setFolderMenu(null); setServerMenuAnchor({ x: event.clientX, y: event.clientY }); setServerMenu(server.id); }}>
+      <ServerRow server={server} depth={depth} selected={selectedId === server.id} connected={serverConnected} busy={tab?.busy ?? false} menuOpen={serverMenu === server.id} menuAnchor={serverMenuAnchor} t={t}
         onSelect={() => { setSelectedId(server.id); setServerMenu(null); }}
         onOpen={() => openServerConnection(server)}
-        onToggleMenu={() => setServerMenu((current) => current === server.id ? null : server.id)}
+        onToggleMenu={(anchor) => { if (anchor) setServerMenuAnchor(anchor); setServerMenu((current) => current === server.id ? null : server.id); }}
         onEdit={() => { setServerMenu(null); setEditing(server); setModal('server'); }}
         onDuplicate={() => void duplicateServer(server)}
         onCopy={() => { setServerMenu(null); void navigator.clipboard.writeText(server.host).catch((reason) => setError(String(reason))); }}
@@ -542,16 +607,16 @@ export default function App() {
     return <div key={folder.id}><div className={`folder-row${indicatorClass(folder.id, 'before')}${indicatorClass(folder.id, 'after')}${indicatorClass(folder.id, 'inside')}${catalogDragPreview?.kind === 'folder' && catalogDragPreview.id === folder.id ? ' catalog-drag-source' : ''}`} style={{ paddingLeft: 10 + depth * 14 }}
       data-catalog-folder-id={folder.id} data-catalog-parent-id={folder.parentId ?? ''} data-catalog-draggable={catalogDragEnabled}
       onPointerDown={(event) => startCatalogDrag({ kind: 'folder', id: folder.id }, event)} onPointerMove={updateCatalogDrag} onPointerUp={endCatalogDrag} onPointerCancel={finishCatalogDrag}
-      onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setServerMenu(null); setFolderMenu(folder.id); }}>
+      onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setServerMenu(null); setFolderMenuAnchor({ x: event.clientX, y: event.clientY }); setFolderMenu(folder.id); }}>
       <button className="tree-label" onClick={() => setCollapsed((current) => { const next = new Set(current); if (next.has(folder.id)) next.delete(folder.id); else next.add(folder.id); return next; })}>{isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}<Folder size={14} /><span>{folder.name}</span></button>
       <div className="folder-actions" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFolderMenu(null); }} onKeyDown={(event) => { if (event.key === 'Escape') setFolderMenu(null); }}>
-        <button className="icon small" title={t('folderActions')} aria-label={t('folderActions')} aria-expanded={folderMenu === folder.id} onClick={() => setFolderMenu((current) => current === folder.id ? null : folder.id)}><Plus size={13} /></button>
-        {folderMenu === folder.id && <div className="folder-menu" role="menu">
+        <button className="icon small" title={t('folderActions')} aria-label={t('folderActions')} aria-expanded={folderMenu === folder.id} onClick={(event) => { const bounds = event.currentTarget.getBoundingClientRect(); setFolderMenuAnchor({ x: bounds.right, y: bounds.bottom + 3, alignRight: true }); setFolderMenu((current) => current === folder.id ? null : folder.id); }}><Plus size={13} /></button>
+        {folderMenu === folder.id && folderMenuAnchor && <CatalogViewportMenu anchor={folderMenuAnchor} className="folder-menu" label={t('folderActions')}>
           <button role="menuitem" onClick={() => { setFolderEditing(null); setFolderParent(folder.id); setFolderName(''); setFolderMenu(null); setModal('folder'); }}><FolderPlus size={13} />{t('addSubfolder')}</button>
           <button role="menuitem" onClick={() => { setEditing(null); setFolderParent(folder.id); setFolderMenu(null); setModal('server'); }}><Server size={13} />{t('addServerHere')}</button>
           <button role="menuitem" onClick={() => { setFolderEditing(folder); setFolderParent(folder.parentId); setFolderName(folder.name); setFolderMenu(null); setModal('folder'); }}><Settings2 size={13} />{t('renameFolder')}</button>
           <button role="menuitem" className="danger-menu-item" onClick={() => void removeFolder(folder)}><Trash2 size={13} />{t('deleteFolder')}</button>
-        </div>}
+        </CatalogViewportMenu>}
       </div>
     </div>{!isCollapsed && <>{children.map((child) => renderFolder(child, depth + 1))}{servers.map((server) => renderServer(server, depth + 1))}</>}</div>;
   };
@@ -586,7 +651,16 @@ export default function App() {
       </aside>}
       <section className="center-panel" ref={centerPanel}>
         {error && <div className="error-banner" role="alert"><span>{error}</span><button className="icon small" onClick={() => setError('')}><X size={14} /></button></div>}
-        <div className="terminal-tabs" role="tablist">{tabs.map((tab) => { const server = catalog.servers.find((item) => item.id === tab.serverId); return <div className={`terminal-tab ${tab.id === activeTabId ? 'active' : ''}`} key={tab.id} role="tab" aria-selected={tab.id === activeTabId}><button className="terminal-tab-name" onClick={() => setActiveTabId(tab.id)}><span className={`status-dot ${tab.session?.state === 'connected' ? 'online' : ''}`} /><span>{server?.name ?? t('deletedServer')}</span></button><button className="icon small" title={t('closeTab')} disabled={tab.busy} onClick={() => closeTab(tab.id)}><X size={11} /></button></div>; })}<button className="icon small new-terminal-tab" title={t('newTab')} disabled={!selected || tabs.length >= MAX_TERMINAL_TABS || !isDesktop} onClick={createTab}><Plus size={14} /></button><div className="tab-spacer" />{activeServer && <span className="workspace-path">{connected ? `${t('connected')} · ` : ''}{activeServer.username}@{activeServer.host}:{activeServer.port}</span>}</div>
+        <div className={`terminal-tabs ${hiddenTabCount > 0 ? 'has-overflow' : ''}`} ref={terminalTabsShell}>
+          <div className="terminal-tabs-list" role="tablist" ref={terminalTabs}>{tabs.map((tab) => { const server = catalog.servers.find((item) => item.id === tab.serverId); return <div className={`terminal-tab ${tab.id === activeTabId ? 'active' : ''}`} key={tab.id} role="tab" aria-selected={tab.id === activeTabId} title={server ? `${server.name}\n${server.username}@${server.host}:${server.port}` : t('deletedServer')}><button className="terminal-tab-name" onClick={() => setActiveTabId(tab.id)}><span className={`status-dot ${tab.session?.state === 'connected' ? 'online' : ''}`} /><span>{server?.name ?? t('deletedServer')}</span></button><button className="icon small" title={t('closeTab')} disabled={tab.busy} onClick={() => closeTab(tab.id)}><X size={11} /></button></div>; })}</div>
+          {hiddenTabCount > 0 && <button className="terminal-tabs-overflow-button" aria-expanded={tabOverflowOpen} aria-label={preferences.locale === 'zh' ? `共 ${tabs.length} 个服务器页签` : `${tabs.length} server tabs in total`} title={preferences.locale === 'zh' ? '展开全部服务器页签' : 'Show all server tabs'} onClick={() => setTabOverflowOpen((open) => !open)}><ChevronDown size={13} /><span>{tabs.length}</span></button>}
+          <div className="tab-spacer" />
+          {activeServer && <span className="workspace-path">{connected ? `${t('connected')} · ` : ''}{activeServer.username}@{activeServer.host}:{activeServer.port}</span>}
+          {tabOverflowOpen && hiddenTabCount > 0 && <div className="terminal-tabs-overflow-menu" role="menu">
+            <div className="terminal-tabs-menu-heading">{preferences.locale === 'zh' ? '服务器页签' : 'Server tabs'}<span>{tabs.length}</span></div>
+            {tabs.map((tab) => { const server = catalog.servers.find((item) => item.id === tab.serverId); return <button key={tab.id} role="menuitemradio" aria-checked={tab.id === activeTabId} className={tab.id === activeTabId ? 'active' : ''} onClick={() => { setActiveTabId(tab.id); setTabOverflowOpen(false); }}><span className={`status-dot ${tab.session?.state === 'connected' ? 'online' : ''}`} /><span><strong>{server?.name ?? t('deletedServer')}</strong>{server && <small>{server.username}@{server.host}:{server.port}</small>}</span>{tab.id === activeTabId && <em>{preferences.locale === 'zh' ? '当前' : 'Current'}</em>}</button>; })}
+          </div>}
+        </div>
         <div className="terminal-area">{tabs.map((tab) => tab.session?.channelId ? <Terminal key={tab.id} session={tab.session} fontFamily={preferences.terminalFontFamily} fontSize={preferences.terminalFontSize} completionEnabled={preferences.terminalCompletionEnabled} theme={preferences.theme} locale={preferences.locale} active={tab.id === activeTabId} t={t} onFontFamilyChange={(terminalFontFamily) => setPreferences((p) => ({ ...p, terminalFontFamily }))} onFontSizeChange={(terminalFontSize) => setPreferences((p) => ({ ...p, terminalFontSize }))} onCompletionEnabledChange={(terminalCompletionEnabled) => setPreferences((p) => ({ ...p, terminalCompletionEnabled }))} onHistory={() => setHistoryOpen(true)} onReconnect={() => void connectTab(tab)} onSelection={(selectedOutput) => { if (tab.session) updateAiContext(tab.session.target, { selectedOutput }); }} /> : null)}{!session?.channelId && ((busy || isConnectingState(session?.state)) && activeServer ? <ConnectionFeedback serverName={activeServer.name} state={session?.state} t={t} /> : <div className="welcome"><div className="welcome-icon"><TerminalSquare size={30} /></div><h1>{activeTab ? activeServer?.name : t('welcome')}</h1><p>{t('welcomeDetail')}</p>{activeServer && <button className="button primary" disabled={!isDesktop || busy} onClick={() => activeTab ? void connectTab(activeTab) : createTab()}>{busy ? t('connecting') : activeTab ? t('reconnect') : t('connect')}</button>}</div>)}</div>
         <div
           className={`vertical-resizer${aiPanelResizing ? ' active' : ''}`}
@@ -635,17 +709,17 @@ export default function App() {
   </main>;
 }
 
-function ServerRow({ server, depth, selected, connected, busy, menuOpen, t, onSelect, onOpen, onToggleMenu, onEdit, onDuplicate, onCopy, onConnect, onDelete }: { server: ServerRecord; depth: number; selected: boolean; connected: boolean; busy: boolean; menuOpen: boolean; t: (key: MessageKey) => string; onSelect: () => void; onOpen: () => void; onToggleMenu: () => void; onEdit: () => void; onDuplicate: () => void; onCopy: () => void; onConnect: () => void; onDelete: () => void }) {
+function ServerRow({ server, depth, selected, connected, busy, menuOpen, menuAnchor, t, onSelect, onOpen, onToggleMenu, onEdit, onDuplicate, onCopy, onConnect, onDelete }: { server: ServerRecord; depth: number; selected: boolean; connected: boolean; busy: boolean; menuOpen: boolean; menuAnchor: CatalogMenuAnchor | null; t: (key: MessageKey) => string; onSelect: () => void; onOpen: () => void; onToggleMenu: (anchor?: CatalogMenuAnchor) => void; onEdit: () => void; onDuplicate: () => void; onCopy: () => void; onConnect: () => void; onDelete: () => void }) {
   return <div className={`server-row ${selected ? 'selected' : ''} ${connected ? 'online' : ''}`} onKeyDown={(event) => { if (event.key === 'Escape' && menuOpen) onToggleMenu(); }}>
     <button className="server-main" style={{ paddingLeft: 12 + depth * 14 }} onClick={onSelect} onDoubleClick={onOpen}><span className="status-dot" /><span><strong>{server.name}</strong><small>{server.username}@{server.host}</small></span></button>
-    {selected && <button className="icon small server-menu-trigger" title={t('serverActions')} aria-label={t('serverActions')} aria-expanded={menuOpen} onClick={onToggleMenu}><MoreHorizontal size={15} /></button>}
-    {menuOpen && <><button className="context-menu-dismiss" aria-label={t('cancel')} onClick={onToggleMenu} /><div className="server-context-menu" role="menu" aria-label={t('serverActions')}>
+    {selected && <button className="icon small server-menu-trigger" title={t('serverActions')} aria-label={t('serverActions')} aria-expanded={menuOpen} onClick={(event) => { const bounds = event.currentTarget.getBoundingClientRect(); onToggleMenu({ x: bounds.right, y: bounds.bottom + 3, alignRight: true }); }}><MoreHorizontal size={15} /></button>}
+    {menuOpen && menuAnchor && <><button className="context-menu-dismiss" aria-label={t('cancel')} onClick={() => onToggleMenu()} /><CatalogViewportMenu anchor={menuAnchor} className="server-context-menu" label={t('serverActions')}>
       <button role="menuitem" onClick={onEdit}><Settings2 size={14} />{t('edit')}</button>
       <button role="menuitem" onClick={onDuplicate}><Copy size={14} />{t('duplicateServer')}</button>
       <button role="menuitem" onClick={onCopy}><Copy size={14} />{t('copyAddress')}</button>
       <button role="menuitem" disabled={busy || !selected} onClick={onConnect}>{connected ? <XCircle size={14} /> : <Play size={14} />}{busy ? t('connecting') : connected ? t('disconnect') : t('connect')}</button>
       <div className="menu-divider" />
       <button role="menuitem" className="danger-menu-item" onClick={onDelete}><Trash2 size={14} />{t('delete')}</button>
-    </div></>}
+    </CatalogViewportMenu></>}
   </div>;
 }

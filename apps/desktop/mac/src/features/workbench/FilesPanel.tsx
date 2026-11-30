@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Archive, ArrowUp, CircleStop, Copy, Download, File, FilePlus, FileText, Folder, FolderInput, FolderOpen, FolderPlus, HardDrive, Link, Pencil, RefreshCw, RotateCcw, Trash2, Upload, X, Zap } from 'lucide-react';
 import { desktop, isDesktop } from '../../ipc/client';
@@ -8,7 +7,8 @@ import type { MessageKey } from '../../i18n';
 import type { RemoteDirectory, RemoteEntry, SessionSnapshot, TransferEvent, TransferState } from '../../types';
 import { formatBytes } from './format';
 import { RemoteFileEditor } from './RemoteFileEditor';
-import { contextMenuPosition, formatRemoteModified, isDragPositionInside, isSupportedArchive, parentRemotePath, remoteArchiveConflictPath, remoteFileError } from './remoteFileUtils';
+import { ViewportContextMenu } from './ViewportContextMenu';
+import { formatRemoteModified, isDragPositionInside, isSupportedArchive, parentRemotePath, remoteArchiveConflictPath, remoteFileError } from './remoteFileUtils';
 
 type Translate = (key: MessageKey) => string;
 
@@ -169,8 +169,7 @@ export function FilesPanel({ session, serverLabel, theme, locale, fontFamily, fo
     event.preventDefault();
     event.stopPropagation();
     if (!directory || extracting) return;
-    const height = entry === null ? 174 : entry.kind === 'file' ? (isSupportedArchive(entry.name) ? 456 : 416) : entry.kind === 'directory' ? 360 : 210;
-    setContextMenu({ entry, ...contextMenuPosition(event.clientX, event.clientY, 196, height, window.innerWidth, window.innerHeight) });
+    setContextMenu({ entry, x: event.clientX, y: event.clientY });
   };
 
   const startFileAction = (type: 'rename' | 'move', entry: RemoteEntry) => {
@@ -399,7 +398,7 @@ export function FilesPanel({ session, serverLabel, theme, locale, fontFamily, fo
     {deleteTarget && <div className="modal-backdrop"><div className="modal remote-delete-modal" role="alertdialog" aria-modal="true" aria-labelledby="remote-delete-title" aria-describedby="remote-delete-description"><header><h2 id="remote-delete-title">{t(deleteTarget.quick ? 'quickDelete' : deleteTarget.entry.kind === 'directory' ? 'deleteFolder' : 'deleteFile')}</h2><button className="icon" title={t('cancel')} aria-label={t('cancel')} disabled={deleting} onClick={() => setDeleteTarget(null)}><X size={15} /></button></header><div className="remote-delete-content"><p id="remote-delete-description">{t(deleteTarget.quick ? 'confirmQuickFileDelete' : 'confirmFileDelete')}</p><strong>{deleteTarget.entry.name}</strong><code>{serverLabel}</code><code>{deleteTarget.entry.path}</code><footer><button autoFocus className="button secondary" disabled={deleting} onClick={() => setDeleteTarget(null)}>{t('cancel')}</button><button className="button danger" disabled={deleting} onClick={() => void remove(deleteTarget)}>{deleteTarget.quick ? <Zap size={13} /> : <Trash2 size={13} />}{deleting ? t('deleting') : t(deleteTarget.quick ? 'confirmQuickDeleteAction' : 'confirmDeleteAction')}</button></footer></div></div></div>}
     {extractConflict && <div className="modal-backdrop"><div className="modal remote-delete-modal" role="alertdialog" aria-modal="true" aria-labelledby="archive-overwrite-title" aria-describedby="archive-overwrite-description"><header><h2 id="archive-overwrite-title">{t(extractConflict.targetPath.endsWith('/') ? 'archiveConflictFolder' : 'archiveOverwriteTitle')}</h2><button className="icon" title={t('cancel')} aria-label={t('cancel')} disabled={extracting} onClick={() => setExtractConflict(null)}><X size={15} /></button></header><div className="remote-delete-content"><p id="archive-overwrite-description">{t(extractConflict.targetPath.endsWith('/') ? 'confirmArchiveOverwriteFolder' : 'confirmArchiveOverwrite')}</p><strong>{t(extractConflict.targetPath.endsWith('/') ? 'archiveConflictFolder' : 'archiveConflictTarget')}：{extractConflict.targetPath.split('/').filter(Boolean).pop() || extractConflict.targetPath}</strong><code>{serverLabel}</code><code>{extractConflict.targetPath}</code><footer><button autoFocus className="button secondary" disabled={extracting} onClick={() => setExtractConflict(null)}>{t('cancel')}</button><button className="button danger" disabled={extracting} onClick={() => void extract(extractConflict.entry, extractConflict.separateDirectory, true)}><Archive size={13} />{t('overwriteAndExtract')}</button></footer></div></div></div>}
     {editingEntry && <RemoteFileEditor key={`${session.target.sessionId}:${editingEntry.path}`} sessionId={session.target.sessionId} generation={session.target.generation} path={editingEntry.path} theme={theme} locale={locale} fontFamily={fontFamily} fontSize={fontSize} t={t} onClose={() => setEditingEntry(null)} onSaved={() => { if (directory) void load(directory.path); }} />}
-    {contextMenu && createPortal(<div ref={contextMenuRef} className="remote-context-menu" role="menu" aria-label={t('files')} style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
+    {contextMenu && <ViewportContextMenu anchor={{ x: contextMenu.x, y: contextMenu.y }} menuRef={contextMenuRef} className="remote-context-menu" label={t('files')}>
       {contextMenu.entry === null && directory && <>
         {menuItem(t('newRemoteFile'), <FilePlus size={13} />, () => beginCreate('file', directory.path))}
         {menuItem(t('newRemoteFolder'), <FolderPlus size={13} />, () => beginCreate('folder', directory.path))}
@@ -446,6 +445,6 @@ export function FilesPanel({ session, serverLabel, theme, locale, fontFamily, fo
         {menuItem(t('quickDelete'), <Zap size={13} />, () => { setContextMenu(null); setDeleteTarget({ entry, quick: true }); }, true)}
       </>; })()}
       {contextMenu.entry?.kind === 'other' && menuItem(t('copyFullPath'), <Copy size={13} />, () => void copyFullPath((contextMenu.entry as RemoteEntry).path))}
-    </div>, document.body)}
+    </ViewportContextMenu>}
   </section>;
 }
