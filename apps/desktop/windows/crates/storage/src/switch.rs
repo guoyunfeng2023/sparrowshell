@@ -370,7 +370,16 @@ fn stage_mutation(
     let mut payload = entity.data.clone();
     payload["revision"] = serde_json::Value::from(revision);
     match entity.entity_type {
-        SyncEntityType::Server => {
+        SyncEntityType::Server
+        | SyncEntityType::BatchTemplate
+        | SyncEntityType::WorkflowDefinition => {
+            // These DTOs use camelCase on the wire. Remove legacy snake_case
+            // fields as well so a previously uploaded payload cannot contain
+            // both aliases and fail deserialization as a duplicate field.
+            if let Some(fields) = payload.as_object_mut() {
+                fields.remove("updated_at");
+                fields.remove("deleted_at");
+            }
             payload["updatedAt"] = serde_json::Value::from(now.to_rfc3339());
             payload["deletedAt"] = if deleted {
                 serde_json::Value::from(now.to_rfc3339())
@@ -378,7 +387,7 @@ fn stage_mutation(
                 serde_json::Value::Null
             };
         }
-        _ => {
+        SyncEntityType::Folder => {
             payload["updated_at"] = serde_json::Value::from(now.to_rfc3339());
             payload["deleted_at"] = if deleted {
                 serde_json::Value::from(now.to_rfc3339())
@@ -956,5 +965,34 @@ mod tests {
         assert_eq!(pending[0].data["revision"], 8);
         assert_eq!(pending[0].data["name"], "local-conflict");
         assert!(repository.unresolved_conflicts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_replace_writes_camel_case_automation_sync_metadata() {
+        let repository = repository("account-a");
+        repository
+            .save_automation_definition(
+                SyncEntityType::BatchTemplate,
+                None,
+                "local automation",
+                serde_json::json!({"command":"uptime","serverIds":[],"maxConcurrent":1}),
+            )
+            .unwrap();
+        clear_outbox(&repository);
+
+        repository
+            .apply_account_switch("account-b", AccountSwitchChoice::LocalReplaceCloud, &[], 0)
+            .unwrap();
+
+        let mutations = repository.outbox_batch_for(Some("account-b"), 100).unwrap();
+        let mutation = mutations
+            .iter()
+            .find(|mutation| mutation.entity_type == SyncEntityType::BatchTemplate)
+            .unwrap();
+        assert!(mutation.data.get("updatedAt").is_some());
+        assert!(mutation.data.get("deletedAt").is_some());
+        assert!(mutation.data.get("updated_at").is_none());
+        assert!(mutation.data.get("deleted_at").is_none());
+        let _: AutomationDefinitionSyncDto = serde_json::from_value(mutation.data.clone()).unwrap();
     }
 }

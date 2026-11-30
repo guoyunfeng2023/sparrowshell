@@ -153,8 +153,8 @@ export function RemoteFileEditor({ sessionId, generation, path, theme, locale, f
       </header>
       <div className="remote-editor-path"><code title={path}>{path}</code></div>
       <div className="remote-editor-toolbar">
-        <span>{t('remoteEditorHint')}</span>
-        <label className="remote-editor-language">{t('remoteEditorLanguage')}<select aria-label={t('remoteEditorLanguage')} value={languageChoice} onChange={(event) => setLanguageChoice(event.target.value as RemoteEditorLanguageChoice)}>
+        <span className="remote-editor-format-hint">{t('remoteEditorHint')}</span>
+        <label className="remote-editor-language"><span>{t('remoteEditorLanguage')}</span><select aria-label={t('remoteEditorLanguage')} value={languageChoice} onChange={(event) => setLanguageChoice(event.currentTarget.value as RemoteEditorLanguageChoice)}>
           <option value="auto">{t('remoteEditorLanguageAuto')}</option>
           <option value="nginx">Nginx</option>
           <option value="properties">Properties</option>
@@ -164,7 +164,7 @@ export function RemoteFileEditor({ sessionId, generation, path, theme, locale, f
           <option value="yaml">YAML</option>
           <option value="plain">{t('remoteEditorPlainText')}</option>
         </select></label>
-        <div><button className="button secondary small" disabled={loading || saving || !loaded} onClick={openSearch}><Search size={12} />{t('remoteEditorSearchReplace')}</button><button className="button secondary small" disabled={loading || saving} onClick={reload}><RefreshCw size={12} className={loading ? 'spin' : ''} />{t('reloadRemoteFile')}</button><button className="button primary small" disabled={loading || saving || !loaded || !dirty} onClick={() => void save()}><Save size={12} />{saving ? t('savingRemoteFile') : t('save')}</button></div>
+        <div className="remote-editor-actions"><button className="button secondary small" disabled={loading || saving || !loaded} onClick={openSearch}><Search size={12} />{t('remoteEditorSearchReplace')}</button><button className="button secondary small" disabled={loading || saving} onClick={reload}><RefreshCw size={12} className={loading ? 'spin' : ''} />{t('reloadRemoteFile')}</button><button className="button primary small" disabled={loading || saving || !loaded || !dirty} onClick={() => void save()}><Save size={12} />{saving ? t('savingRemoteFile') : t('save')}</button></div>
       </div>
       {error && <div className="ops-error remote-editor-error" role="alert">{error}</div>}
       {savedNotice && !dirty && <div className="remote-editor-success" role="status">{t('remoteFileSaveSuccess')}</div>}

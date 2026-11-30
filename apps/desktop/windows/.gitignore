@@ -1,0 +1,10 @@
+# Rust
+target/
+
+# Node / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Tauri generated files
+src-tauri/gen/

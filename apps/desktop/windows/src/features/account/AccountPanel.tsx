@@ -125,7 +125,7 @@ export function AccountPanel({ locale, initialStatus, onClose, onCatalogChanged,
       if (disposed) dispose(); else unlisten = dispose;
     });
     void desktop.onSyncError((reason) => {
-      if (!disposed) setError(locale === 'zh' ? `自动同步失败：${reason}` : `Automatic sync failed: ${reason}`);
+      if (!disposed) setError(locale === 'zh' ? `自动同步失败：${localizeAccountError(reason, 'zh')}` : `Automatic sync failed: ${localizeAccountError(reason, 'en')}`);
     }).then((dispose) => {
       if (disposed) dispose(); else unlistenError = dispose;
     });
