@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
-    #[error("local synchronization state could not be persisted")]
+    #[error("local synchronization state could not be persisted: {0}")]
     Storage(#[from] sparrowshell_storage::StorageError),
     #[error("cloud synchronization unavailable: {0}")]
     Transport(&'static str),
@@ -690,6 +690,42 @@ mod tests {
         let mut poisoned = mutation.data;
         poisoned["password"] = serde_json::Value::String("canary-not-a-real-secret".into());
         assert!(serde_json::from_value::<FolderSyncDto>(poisoned).is_err());
+    }
+
+    #[test]
+    fn remote_automation_accepts_legacy_snake_case_metadata() {
+        let repository = Repository::in_memory().unwrap();
+        let id = Uuid::new_v4();
+        let result = repository.apply_remote_page(&SyncPullPage {
+            changes: vec![SyncChange {
+                change_seq: 1,
+                entity_type: SyncEntityType::BatchTemplate,
+                entity_id: id,
+                revision: 1,
+                deleted: false,
+                data: serde_json::json!({
+                    "id": id,
+                    "name": "legacy automation",
+                    "definition": {"command":"uptime","serverIds":[],"maxConcurrent":1},
+                    "revision": 1,
+                    "updated_at": "2026-11-26T05:31:00.882Z",
+                    "deleted_at": null
+                }),
+            }],
+            next_cursor: 1,
+            has_more: false,
+            snapshot_required: false,
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(repository.sync_cursor().unwrap(), 1);
+        assert_eq!(
+            repository
+                .automation_definitions(SyncEntityType::BatchTemplate)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

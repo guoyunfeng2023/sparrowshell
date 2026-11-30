@@ -20,7 +20,9 @@ describe('remote editor language detection', () => {
     ['/opt/app/app.properties', 'Properties files'],
     ['/opt/app/app.ini', 'Properties files'],
     ['/etc/nginx/nginx.conf', 'Nginx'],
+    ['/etc/nginx/nginx.prod.conf', 'Nginx'],
     ['/etc/nginx/conf.d/default.conf', 'Nginx'],
+    ['/etc/nginx/sites-available/app.conf', 'Nginx'],
     ['/etc/nginx/sites-enabled/app.conf', 'Nginx'],
     ['/etc/redis/redis.conf', 'Properties files'],
   ])('detects %s as %s', (path, language) => {
@@ -46,12 +48,13 @@ describe('remote editor language detection', () => {
     expect(support.language.name).toBe('nginx');
   });
 
-  it('allows manual language selection and plain text', async () => {
-    const description = remoteEditorLanguageDescription('/etc/redis/redis.conf', 'nginx');
-    expect(description?.name).toBe('Nginx');
-    expect((await description!.load()).language.name).toBe('nginx');
+  it('allows any configuration file to use Nginx highlighting manually', () => {
+    expect(remoteEditorLanguageDescription('/etc/redis/redis.conf', 'nginx')?.name).toBe('Nginx');
+  });
+
+  it('allows plain text and JSON to be selected manually', () => {
     expect(remoteEditorLanguageDescription('/etc/nginx/nginx.conf', 'plain')).toBeNull();
-    expect(remoteEditorLanguageDescription('/opt/app/unknown.custom', 'json')?.name).toBe('JSON');
+    expect(remoteEditorLanguageDescription('/opt/app/notes.custom-unknown', 'json')?.name).toBe('JSON');
   });
 
   it('falls back to plain text for unknown extensions and extensionless files', () => {

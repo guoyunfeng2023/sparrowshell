@@ -20,7 +20,9 @@ pub struct AutomationDefinitionSyncDto {
     pub name: String,
     pub definition: serde_json::Value,
     pub revision: u64,
+    #[serde(alias = "updated_at")]
     pub updated_at: DateTime<Utc>,
+    #[serde(alias = "deleted_at")]
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
@@ -193,5 +195,32 @@ pub fn sync_dto(
             serde_json::to_value(ServerSyncDto::from(server)).ok()
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automation_dto_accepts_legacy_snake_case_and_serializes_camel_case() {
+        let id = Uuid::new_v4();
+        let dto: AutomationDefinitionSyncDto = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": "legacy",
+            "definition": {"command": "uptime", "serverIds": [], "maxConcurrent": 1},
+            "revision": 1,
+            "updated_at": "2026-11-26T05:31:00.882Z",
+            "deleted_at": null
+        }))
+        .unwrap();
+        assert_eq!(dto.id, id);
+        assert!(dto.deleted_at.is_none());
+
+        let encoded = serde_json::to_value(dto).unwrap();
+        assert!(encoded.get("updatedAt").is_some());
+        assert!(encoded.get("deletedAt").is_some());
+        assert!(encoded.get("updated_at").is_none());
+        assert!(encoded.get("deleted_at").is_none());
     }
 }

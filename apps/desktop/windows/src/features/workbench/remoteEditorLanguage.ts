@@ -7,9 +7,9 @@ export type RemoteEditorLanguageChoice = 'auto' | 'plain' | 'nginx' | 'propertie
 
 const dockerfile = LanguageDescription.matchFilename(languages, 'Dockerfile');
 const shell = LanguageDescription.matchFilename(languages, 'deploy.sh');
+const json = LanguageDescription.matchFilename(languages, 'config.json');
+const yaml = LanguageDescription.matchFilename(languages, 'config.yaml');
 const properties = languages.find((language) => language.name === 'Properties files');
-const json = languages.find((language) => language.name === 'JSON');
-const yaml = languages.find((language) => language.name === 'YAML');
 
 const dotenv = LanguageDescription.of({
   name: 'Dotenv',
@@ -27,24 +27,25 @@ function alias(name: string, description: LanguageDescription | null | undefined
 const dockerfileVariants = alias('Dockerfile', dockerfile);
 const makefile = alias('Makefile', shell);
 const genericConfig = alias('Properties files', properties);
+const manualLanguages = { nginx, properties: genericConfig, dotenv, shell, json, yaml };
+
+function isNginxConfig(path: string, name: string): boolean {
+  if (/^nginx.*\.conf$/i.test(name)) return true;
+  return /(?:^|\/)nginx\/(?:conf\.d|sites-available|sites-enabled)\/[^/]+$/i.test(path);
+}
 
 export function remoteEditorLanguageDescription(path: string, choice: RemoteEditorLanguageChoice = 'auto'): LanguageDescription | null {
   if (choice === 'plain') return null;
-  if (choice === 'nginx') return nginx;
-  if (choice === 'properties') return genericConfig;
-  if (choice === 'dotenv') return dotenv;
-  if (choice === 'shell') return shell;
-  if (choice === 'json') return json ?? null;
-  if (choice === 'yaml') return yaml ?? null;
+  if (choice !== 'auto') return manualLanguages[choice] ?? null;
 
-  const name = path.split('/').pop() || path;
+  const normalizedPath = path.replace(/\\/g, '/');
+  const name = normalizedPath.split('/').pop() || normalizedPath;
   if (/^(?:\.env(?:\..+)?|.+\.env(?:\..+)?)$/i.test(name)) return dotenv;
   if (/^(?:Dockerfile(?:\..+)?|.+\.dockerfile)$/i.test(name)) return dockerfileVariants;
   if (/^Makefile$/i.test(name)) return makefile;
-  if (/^nginx.*\.conf$/i.test(name) || /\/nginx\/(?:conf\.d|sites-(?:available|enabled))\//i.test(path)) return nginx;
+  if (isNginxConfig(normalizedPath, name)) return nginx;
 
   const detected = LanguageDescription.matchFilename(languages, name);
-  if (detected?.name === 'Nginx') return nginx;
   if (detected) return detected;
   if (/\.conf$/i.test(name)) return genericConfig;
   return null;

@@ -13,5 +13,9 @@ describe('localizeAccountError', () => {
     expect(localizeAccountError('local database error: FOREIGN KEY constraint failed', 'en'))
       .toContain('Local restore failed');
     expect(localizeAccountError('custom account error', 'zh')).toBe('custom account error');
+    expect(localizeAccountError('local synchronization state could not be persisted: invalid or inconsistent synchronization payload', 'zh'))
+      .toBe('云端同步数据无效或不完整，请稍后重试。');
+    expect(localizeAccountError('local synchronization state could not be persisted: local database error: database is locked', 'zh'))
+      .toBe('本地同步状态保存失败，请稍后重试。');
   });
 });
