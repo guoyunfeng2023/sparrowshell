@@ -67,3 +67,28 @@
 .terminal-tabs-overflow-current{flex:none;color:var(--accent);font-size:9px;white-space:nowrap}
 .catalog-viewport-menu{position:fixed!important;right:auto!important;bottom:auto!important;max-height:calc(100vh - 16px);overflow-y:auto}
 .viewport-context-menu{position:fixed}
+
+/* Keep the folder operation target visible while its menu or deletion dialog is open. */
+.folder-row.context-target{background:var(--accent-bg);color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent)}
+
+/* Resizable workbench: one visible 1px divider with a larger invisible drag target. */
+.workbench{grid-template-columns:var(--catalog-panel-width,230px) 1px minmax(0,1fr) 1px var(--info-panel-width,320px)}
+.workbench.left-hidden{grid-template-columns:minmax(0,1fr) 1px var(--info-panel-width,320px)}
+.workbench.right-hidden{grid-template-columns:var(--catalog-panel-width,230px) 1px minmax(0,1fr)}
+.workbench.left-hidden.right-hidden{grid-template-columns:minmax(0,1fr)}
+.catalog-panel{border-right:0}
+.info-panel{border-left:0}
+.sidebar-resizer{position:relative;z-index:4;width:1px;min-width:1px;min-height:0;padding:0;cursor:col-resize;touch-action:none;background:var(--panel)}
+.sidebar-resizer::before{content:"";position:absolute;inset:0 -3px}
+.sidebar-resizer>span{position:absolute;top:0;bottom:0;left:0;width:1px;background:var(--border)}
+.sidebar-resizer:hover>span,.sidebar-resizer.active>span{left:-1px;width:3px;background:var(--accent)}
+.sidebar-resizer:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+
+/* All app scrollbars appear only while their own region is scrolling. */
+body *{scrollbar-width:thin;scrollbar-color:transparent transparent !important}
+body *::-webkit-scrollbar{width:8px;height:8px}
+body *::-webkit-scrollbar-button{display:none !important;width:0;height:0}
+body *::-webkit-scrollbar-track,body *::-webkit-scrollbar-corner{background:transparent !important}
+body *::-webkit-scrollbar-thumb{border:2px solid transparent;border-radius:8px;background:transparent !important;background-clip:padding-box}
+body .scrollbar-scrolling{scrollbar-color:color-mix(in srgb,var(--muted) 72%,transparent) transparent !important}
+body .scrollbar-scrolling::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--muted) 72%,transparent) !important;background-clip:padding-box}
