@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent, HTMLAttributes, PointerEvent, ReactNode } from 'react';
+import type { CSSProperties, FormEvent, HTMLAttributes, PointerEvent, ReactNode } from 'react';
 import { Bell, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, Globe2, Languages, Moon, MoreHorizontal, PanelLeftClose, PanelRightClose, Play, Plus, RefreshCw, Search, Server, Settings2, ShieldCheck, Sun, TerminalSquare, Trash2, X, XCircle } from 'lucide-react';
 import { desktop, isDesktop } from './ipc/client';
 import { messages } from './i18n';
@@ -13,7 +13,8 @@ import { HistoryPanel } from './features/history/HistoryPanel';
 import { MonitorPanel } from './features/workbench/MonitorPanel';
 import { FilesPanel } from './features/workbench/FilesPanel';
 import { LocalizedContextMenu } from './features/workbench/LocalizedContextMenu';
-import { clampAiPanelHeight, draggedAiPanelHeight, MIN_AI_PANEL_HEIGHT } from './features/workbench/panelSizing';
+import { clampAiPanelHeight, clampWorkbenchPanelWidth, constrainWorkbenchWidths, DEFAULT_WORKBENCH_WIDTHS, draggedAiPanelHeight, draggedWorkbenchPanelWidth, MIN_AI_PANEL_HEIGHT, parseWorkbenchWidths, WORKBENCH_PANEL_LIMITS, workbenchPanelMaximum } from './features/workbench/panelSizing';
+import type { WorkbenchPanel, WorkbenchWidths } from './features/workbench/panelSizing';
 import { DEFAULT_DYNAMIC_AGENT_STEPS, MAX_DYNAMIC_AGENT_STEPS, MIN_DYNAMIC_AGENT_STEPS } from './features/ai/dynamicAiAgent';
 import { AutomationPanel } from './features/automation/AutomationPanel';
 import { ConnectionFeedback, isConnectingState } from './features/connection/ConnectionFeedback';
@@ -28,6 +29,7 @@ import type { AccountStatus, AiContextData, CatalogSnapshot, ConnectResult, Fold
 const emptyServer: ServerInput = { id: null, folderId: null, name: '', host: '', port: 22, username: '', authType: 'password', privateKeyPathHint: null, jumpServerId: null };
 const defaults: Preferences = { theme: 'dark', locale: 'zh', terminalFontFamily: 'SFMono-Regular, Menlo, monospace', terminalFontSize: 13, terminalCompletionEnabled: true, aiMaxSteps: DEFAULT_DYNAMIC_AGENT_STEPS };
 const preferencesStorageKey = import.meta.env.DEV ? 'sparrowshell.desktop.development.preferences' : 'sparrowshell.desktop.preferences';
+const workbenchWidthsStorageKey = import.meta.env.DEV ? 'sparrowshell.desktop.development.workbench-widths' : 'sparrowshell.desktop.workbench-widths';
 
 function Modal({ title, children, onClose }: { title: string; children: ReactNode; onClose: () => void }) {
   return <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label={title}>
@@ -169,6 +171,9 @@ export default function App() {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [leftVisible, setLeftVisible] = useState(true);
   const [rightVisible, setRightVisible] = useState(true);
+  const [workbenchWidths, setWorkbenchWidths] = useState<WorkbenchWidths>(() => parseWorkbenchWidths(localStorage.getItem(workbenchWidthsStorageKey)));
+  const [sidebarResizing, setSidebarResizing] = useState<WorkbenchPanel | null>(null);
+  const sidebarDrag = useRef<{ panel: WorkbenchPanel; pointerId: number; startX: number; startWidth: number } | null>(null);
   const [aiPanelHeight, setAiPanelHeight] = useState(320);
   const [aiPanelResizing, setAiPanelResizing] = useState(false);
   const centerPanel = useRef<HTMLElement>(null);
@@ -197,6 +202,7 @@ export default function App() {
   const terminalTabsOverflow = useRef<HTMLDivElement>(null);
   const [hiddenTabCount, setHiddenTabCount] = useState(0);
   const [tabOverflowOpen, setTabOverflowOpen] = useState(false);
+  const [tabMenu, setTabMenu] = useState<CatalogMenuState | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [error, setError] = useState('');
   const [accountStatus, setAccountStatus] = useState<AccountStatus>({ state: 'signed_out' });
@@ -258,6 +264,29 @@ export default function App() {
       updateCheckStarted.current = true;
       void checkForUpdates(false).catch(() => {});
     }
+  }, []);
+  useEffect(() => {
+    const scrollTimers = new Map<HTMLElement, number>();
+    const handleScroll = (event: Event) => {
+      if (!(event.target instanceof HTMLElement)) return;
+      const target = event.target;
+      target.classList.add('scrollbar-scrolling');
+      const previousTimer = scrollTimers.get(target);
+      if (previousTimer !== undefined) window.clearTimeout(previousTimer);
+      scrollTimers.set(target, window.setTimeout(() => {
+        target.classList.remove('scrollbar-scrolling');
+        scrollTimers.delete(target);
+      }, 650));
+    };
+    document.addEventListener('scroll', handleScroll, true);
+    return () => {
+      document.removeEventListener('scroll', handleScroll, true);
+      for (const [target, timer] of scrollTimers) {
+        window.clearTimeout(timer);
+        target.classList.remove('scrollbar-scrolling');
+      }
+      scrollTimers.clear();
+    };
   }, []);
   useEffect(() => {
     let disposed = false;
@@ -326,6 +355,12 @@ export default function App() {
     };
   }, [tabOverflowOpen]);
   useEffect(() => {
+    if (!tabMenu) return;
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setTabMenu(null); };
+    document.addEventListener('keydown', closeOnEscape);
+    return () => document.removeEventListener('keydown', closeOnEscape);
+  }, [tabMenu]);
+  useEffect(() => {
     if (!aiPanelResizing) return;
     const previousCursor = document.body.style.cursor;
     const previousUserSelect = document.body.style.userSelect;
@@ -356,6 +391,100 @@ export default function App() {
     aiPanelDrag.current = null;
     setAiPanelResizing(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+  };
+  const workbenchContainerWidth = () => centerPanel.current?.parentElement?.clientWidth ?? window.innerWidth;
+  const otherSidebarWidth = (panel: WorkbenchPanel, widths = workbenchWidths) => panel === 'catalog'
+    ? (rightVisible ? widths.info : 0)
+    : (leftVisible ? widths.catalog : 0);
+  useEffect(() => {
+    localStorage.setItem(workbenchWidthsStorageKey, JSON.stringify(workbenchWidths));
+  }, [workbenchWidths]);
+  useEffect(() => {
+    const constrainWidths = () => {
+      const containerWidth = workbenchContainerWidth();
+      setWorkbenchWidths((current) => {
+        const next = constrainWorkbenchWidths(current, containerWidth, leftVisible, rightVisible);
+        return next.catalog === current.catalog && next.info === current.info ? current : next;
+      });
+    };
+    constrainWidths();
+    const container = centerPanel.current?.parentElement;
+    const observer = new ResizeObserver(constrainWidths);
+    if (container) observer.observe(container);
+    window.addEventListener('resize', constrainWidths);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', constrainWidths);
+    };
+  }, [leftVisible, rightVisible]);
+  useEffect(() => {
+    if (!sidebarResizing) return;
+    const previousCursor = document.body.style.cursor;
+    const previousUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    return () => {
+      document.body.style.cursor = previousCursor;
+      document.body.style.userSelect = previousUserSelect;
+    };
+  }, [sidebarResizing]);
+  const adjustSidebarWidth = (panel: WorkbenchPanel, width: number) => {
+    const containerWidth = workbenchContainerWidth();
+    setWorkbenchWidths((current) => ({
+      ...current,
+      [panel]: clampWorkbenchPanelWidth(panel, width, containerWidth, otherSidebarWidth(panel, current)),
+    }));
+  };
+  const startSidebarDrag = (panel: WorkbenchPanel, event: PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    sidebarDrag.current = { panel, pointerId: event.pointerId, startX: event.clientX, startWidth: workbenchWidths[panel] };
+    setSidebarResizing(panel);
+  };
+  const moveSidebarDrag = (event: PointerEvent<HTMLDivElement>) => {
+    const drag = sidebarDrag.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    const containerWidth = workbenchContainerWidth();
+    setWorkbenchWidths((current) => ({
+      ...current,
+      [drag.panel]: draggedWorkbenchPanelWidth(drag.panel, drag.startWidth, drag.startX, event.clientX, containerWidth, otherSidebarWidth(drag.panel, current)),
+    }));
+  };
+  const finishSidebarDrag = (event: PointerEvent<HTMLDivElement>) => {
+    if (sidebarDrag.current?.pointerId !== event.pointerId) return;
+    sidebarDrag.current = null;
+    setSidebarResizing(null);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+  };
+  const sidebarResizer = (panel: WorkbenchPanel) => {
+    const limits = WORKBENCH_PANEL_LIMITS[panel];
+    const label = panel === 'catalog'
+      ? (preferences.locale === 'zh' ? '调整左侧服务器目录宽度' : 'Resize server catalog')
+      : (preferences.locale === 'zh' ? '调整右侧服务器状态区域宽度' : 'Resize server information panel');
+    return <div
+      className={`sidebar-resizer${sidebarResizing === panel ? ' active' : ''}`}
+      role="separator"
+      aria-label={label}
+      aria-orientation="vertical"
+      aria-valuemin={limits.minimum}
+      aria-valuemax={workbenchPanelMaximum(panel, workbenchContainerWidth(), otherSidebarWidth(panel))}
+      aria-valuenow={Math.round(workbenchWidths[panel])}
+      title={preferences.locale === 'zh' ? '左右拖动调整宽度，双击恢复默认' : 'Drag to resize; double-click to restore the default width'}
+      tabIndex={0}
+      onPointerDown={(event) => startSidebarDrag(panel, event)}
+      onPointerMove={moveSidebarDrag}
+      onPointerUp={finishSidebarDrag}
+      onPointerCancel={finishSidebarDrag}
+      onDoubleClick={() => adjustSidebarWidth(panel, DEFAULT_WORKBENCH_WIDTHS[panel])}
+      onKeyDown={(event) => {
+        const direction = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+        if (!direction) return;
+        event.preventDefault();
+        adjustSidebarWidth(panel, workbenchWidths[panel] + direction * 16 * (panel === 'catalog' ? 1 : -1));
+      }}
+    ><span /></div>;
   };
   useEffect(() => {
     if (!folderMenu) return;
@@ -629,7 +758,8 @@ export default function App() {
     const children = catalog.folders.filter((item) => item.parentId === folder.id);
     const servers = visibleServers.filter((server) => server.folderId === folder.id);
     const isCollapsed = collapsed.has(folder.id);
-    return <div key={folder.id}><div className={`folder-row${indicatorClass(folder.id, 'before')}${indicatorClass(folder.id, 'after')}${indicatorClass(folder.id, 'inside')}${catalogDragPreview?.kind === 'folder' && catalogDragPreview.id === folder.id ? ' catalog-drag-source' : ''}`} style={{ paddingLeft: 10 + depth * 14 }}
+    const isContextTarget = folderMenu?.id === folder.id || (catalogDeleteTarget?.kind === 'folder' && catalogDeleteTarget.folder.id === folder.id);
+    return <div key={folder.id}><div className={`folder-row${isContextTarget ? ' context-target' : ''}${indicatorClass(folder.id, 'before')}${indicatorClass(folder.id, 'after')}${indicatorClass(folder.id, 'inside')}${catalogDragPreview?.kind === 'folder' && catalogDragPreview.id === folder.id ? ' catalog-drag-source' : ''}`} style={{ paddingLeft: 10 + depth * 14 }}
       data-catalog-folder-id={folder.id} data-catalog-parent-id={folder.parentId ?? ''} data-catalog-draggable={catalogDragEnabled}
       onPointerDown={(event) => startCatalogDrag({ kind: 'folder', id: folder.id }, event)} onPointerMove={updateCatalogDrag} onPointerUp={endCatalogDrag} onPointerCancel={finishCatalogDrag}
       onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setServerMenu(null); setFolderMenu({ id: folder.id, anchor: { x: event.clientX, y: event.clientY } }); }}>
@@ -649,7 +779,7 @@ export default function App() {
     </div>{!isCollapsed && <>{children.map((child) => renderFolder(child, depth + 1))}{servers.map((server) => renderServer(server, depth + 1))}</>}</div>;
   };
 
-  return <main className="app-shell" onClickCapture={(event) => { if (suppressCatalogClick.current) { event.preventDefault(); event.stopPropagation(); } }}>
+  return <main className="app-shell" style={{ '--catalog-panel-width': `${workbenchWidths.catalog}px`, '--info-panel-width': `${workbenchWidths.info}px` } as CSSProperties} onClickCapture={(event) => { if (suppressCatalogClick.current) { event.preventDefault(); event.stopPropagation(); } }}>
     <header className="titlebar" data-tauri-drag-region="deep"><div className="brand"><span className="brand-mark"><TerminalSquare size={17} /></span><strong>SparrowShell</strong></div><nav><button className="active"><TerminalSquare size={14} />{t('workspace')}</button><button disabled={!automationTargets.length} title={automationTargets.length ? '' : preferences.locale === 'zh' ? '请先连接至少一台服务器' : 'Connect at least one server first'} onClick={() => setModal('automation')}><Play size={14} />{preferences.locale === 'zh' ? '批量与自动化' : 'Automation'}</button></nav><div className="title-actions"><span className="global-status"><span className="status-dot online" />{tabs.filter((tab) => tab.session?.state === 'connected').length}{preferences.locale === 'zh' ? ' 个连接正常' : ' connections online'}</span><button className="language-switch" title={preferences.locale === 'zh' ? 'Switch to English' : '切换为中文'} onClick={() => setPreferences((p) => ({ ...p, locale: p.locale === 'zh' ? 'en' : 'zh' }))}><Globe2 size={14} /><span>{preferences.locale === 'zh' ? '中文' : 'EN'}</span></button><button className="icon notification-button" title={preferences.locale === 'zh' ? '通知' : 'Notifications'} aria-label={preferences.locale === 'zh' ? '通知' : 'Notifications'}><Bell size={16} /><i className="notification-dot" /></button><button className={`icon ${!leftVisible ? 'active' : ''}`} title={leftVisible ? '收起左侧栏' : '展开左侧栏'} onClick={() => setLeftVisible((value) => !value)}><PanelLeftClose size={16} /></button><button className={`icon ${!rightVisible ? 'active' : ''}`} title={rightVisible ? '收起右侧栏' : '展开右侧栏'} onClick={() => setRightVisible((value) => !value)}><PanelRightClose size={16} /></button><button className="icon" onClick={() => setModal('settings')} aria-label={t('settings')}><Settings2 size={16} /></button></div></header>
     {!isDesktop && <div className="preview-banner">{t('preview')}</div>}
     <LocalizedContextMenu className={`workbench ${!leftVisible ? 'left-hidden' : ''} ${!rightVisible ? 'right-hidden' : ''}`} t={t}>
@@ -674,10 +804,26 @@ export default function App() {
         <button className="account-entry" onClick={() => setModal('account')}><span className="account-avatar"><ShieldCheck size={16} /></span><span><strong title={accountSession?.email ?? undefined}>{accountSession ? (accountSession.nickname || accountSession.email || accountSession.userId) : (preferences.locale === 'zh' ? '未登录' : 'Signed out')}</strong><small>{accountSession ? (preferences.locale === 'zh' ? '已登录 · 云同步' : 'Signed in · Cloud sync') : (preferences.locale === 'zh' ? '登录后同步配置' : 'Sign in to sync configurations')}</small></span><ChevronRight size={14} /></button>
         <div className="sidebar-note"><ShieldCheck size={16} /><p>{t('secret')}</p></div>
       </aside>}
+      {leftVisible && sidebarResizer('catalog')}
       <section className="center-panel" ref={centerPanel}>
         {error && <div className="error-banner" role="alert"><span>{error}</span><button className="icon small" onClick={() => setError('')}><X size={14} /></button></div>}
         <div className="terminal-tabs">
-          <div className="terminal-tabs-list" role="tablist" ref={terminalTabs}>{tabs.map((tab) => { const server = catalog.servers.find((item) => item.id === tab.serverId); return <div className={`terminal-tab ${tab.id === activeTabId ? 'active' : ''}`} key={tab.id} role="tab" aria-selected={tab.id === activeTabId}><button className="terminal-tab-name" onClick={() => setActiveTabId(tab.id)}><span className={`status-dot ${tab.session?.state === 'connected' ? 'online' : ''}`} /><span>{server?.name ?? t('deletedServer')}</span></button><button className="icon small" title={t('closeTab')} disabled={tab.busy} onClick={() => closeTab(tab.id)}><X size={11} /></button></div>; })}</div>
+          <div className="terminal-tabs-list" role="tablist" ref={terminalTabs}>{tabs.map((tab) => {
+            const server = catalog.servers.find((item) => item.id === tab.serverId);
+            return <div
+              className={`terminal-tab ${tab.id === activeTabId ? 'active' : ''}`}
+              key={tab.id}
+              role="tab"
+              aria-selected={tab.id === activeTabId}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setActiveTabId(tab.id);
+                setTabOverflowOpen(false);
+                setTabMenu({ id: tab.id, anchor: { x: event.clientX, y: event.clientY } });
+              }}
+            ><button className="terminal-tab-name" onClick={() => setActiveTabId(tab.id)}><span className={`status-dot ${tab.session?.state === 'connected' ? 'online' : ''}`} /><span>{server?.name ?? t('deletedServer')}</span></button><button className="icon small" title={t('closeTab')} disabled={tab.busy} onClick={() => closeTab(tab.id)}><X size={11} /></button></div>;
+          })}</div>
           {hiddenTabCount > 0 && <div className="terminal-tabs-overflow" ref={terminalTabsOverflow}>
             <button className="terminal-tabs-overflow-button" title={preferences.locale === 'zh' ? '查看全部服务器页签' : 'View all server tabs'} aria-label={preferences.locale === 'zh' ? '查看全部服务器页签' : 'View all server tabs'} aria-expanded={tabOverflowOpen} onClick={() => setTabOverflowOpen((current) => !current)}><ChevronDown size={13} /><span>{tabs.length}</span></button>
             {tabOverflowOpen && <div className="terminal-tabs-overflow-menu" role="menu" aria-label={preferences.locale === 'zh' ? '全部服务器页签' : 'All server tabs'}>{tabs.map((tab) => {
@@ -691,6 +837,15 @@ export default function App() {
           </div>}
           <div className="tab-spacer" />{activeServer && <span className="workspace-path">{connected ? `${t('connected')} · ` : ''}{activeServer.username}@{activeServer.host}:{activeServer.port}</span>}
         </div>
+        {tabMenu && (() => {
+          const tab = tabs.find((item) => item.id === tabMenu.id);
+          if (!tab) return null;
+          return <><button className="context-menu-dismiss" aria-label={t('cancel')} onClick={() => setTabMenu(null)} /><CatalogViewportMenu anchor={tabMenu.anchor} className="server-context-menu tab-context-menu" role="menu" aria-label={t('serverActions')} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
+            <button role="menuitem" disabled={tab.busy} onClick={() => { setTabMenu(null); setActiveTabId(tab.id); void connectTab(tab); }}><RefreshCw size={14} />{tab.busy ? t('connecting') : t('reconnect')}</button>
+            <div className="menu-divider" />
+            <button role="menuitem" disabled={tab.busy} onClick={() => { setTabMenu(null); closeTab(tab.id); }}><X size={14} />{t('closeConnection')}</button>
+          </CatalogViewportMenu></>;
+        })()}
         <div className="terminal-area">{tabs.map((tab) => tab.session?.channelId ? <Terminal key={tab.id} session={tab.session} fontFamily={preferences.terminalFontFamily} fontSize={preferences.terminalFontSize} completionEnabled={preferences.terminalCompletionEnabled} theme={preferences.theme} locale={preferences.locale} active={tab.id === activeTabId} t={t} onFontFamilyChange={(terminalFontFamily) => setPreferences((p) => ({ ...p, terminalFontFamily }))} onFontSizeChange={(terminalFontSize) => setPreferences((p) => ({ ...p, terminalFontSize }))} onCompletionEnabledChange={(terminalCompletionEnabled) => setPreferences((p) => ({ ...p, terminalCompletionEnabled }))} onHistory={() => setHistoryOpen(true)} onReconnect={() => void connectTab(tab)} onSelection={(selectedOutput) => { if (tab.session) updateAiContext(tab.session.target, { selectedOutput }); }} /> : null)}{!session?.channelId && ((busy || isConnectingState(session?.state)) && activeServer ? <ConnectionFeedback serverName={activeServer.name} state={session?.state} t={t} /> : <div className="welcome"><div className="welcome-icon"><TerminalSquare size={30} /></div><h1>{activeTab ? activeServer?.name : t('welcome')}</h1><p>{t('welcomeDetail')}</p>{activeServer && <button className="button primary" disabled={!isDesktop || busy} onClick={() => activeTab ? void connectTab(activeTab) : createTab()}>{busy ? t('connecting') : activeTab ? t('reconnect') : t('connect')}</button>}</div>)}</div>
         <div
           className={`vertical-resizer${aiPanelResizing ? ' active' : ''}`}
@@ -717,6 +872,7 @@ export default function App() {
           <AiPanel session={session} serverName={activeServer?.name ?? ''} connected={connected} locale={preferences.locale} contextData={session ? aiContexts[`${session.target.serverId}:${session.target.sessionId}:${session.target.generation}`] : undefined} maxSteps={preferences.aiMaxSteps} t={t} />
         </div>
       </section>
+      {rightVisible && sidebarResizer('info')}
       <aside className={`info-panel${rightVisible ? '' : ' info-panel-hidden'}`}>{connected && session && activeServer ? <><MonitorPanel session={session} serverName={activeServer.name} host={activeServer.host} username={activeServer.username} locale={preferences.locale} t={t} onSnapshot={(systemInfo) => updateAiContext(session.target, { systemInfo })} /><FilesPanel session={session} serverLabel={`${activeServer.name} · ${activeServer.username}@${activeServer.host}:${activeServer.port}`} theme={preferences.theme} locale={preferences.locale} fontFamily={preferences.terminalFontFamily} fontSize={preferences.terminalFontSize} t={t} onDirectory={(workingDirectory, directoryEntries) => updateAiContext(session.target, { workingDirectory, directoryEntries })} /></> : <><div className="panel-heading"><span>{t('local')}</span><ShieldCheck size={16} /></div><div className="info-card"><ShieldCheck size={22} /><h3>{t('noAccount')}</h3><p>{t('secret')}</p></div>{activeServer && <dl className="server-facts"><div><dt>{t('name')}</dt><dd>{activeServer.name}</dd></div><div><dt>{t('host')}</dt><dd>{activeServer.host}</dd></div><div><dt>{t('port')}</dt><dd>{activeServer.port}</dd></div><div><dt>{t('username')}</dt><dd>{activeServer.username}</dd></div><div><dt>{t('authentication')}</dt><dd>{t(activeServer.authType === 'password' ? 'password' : 'privateKey')}</dd></div></dl>}</>}</aside>
     </LocalizedContextMenu>
     {modal === 'account' && <AccountPanel locale={preferences.locale} initialStatus={accountStatus} onClose={() => { setModal(null); void refreshAccountStatus().catch(() => {}); }} onCatalogChanged={refresh} onAccountChanged={refreshAccountStatus} />}
