@@ -13,6 +13,8 @@ import { HistoryPanel } from './features/history/HistoryPanel';
 import { MonitorPanel } from './features/workbench/MonitorPanel';
 import { FilesPanel } from './features/workbench/FilesPanel';
 import { LocalizedContextMenu } from './features/workbench/LocalizedContextMenu';
+import { connectedTabsByServer, MAX_TERMINAL_TABS, nextTerminalSequence, TerminalTabLifecycle, terminalTabLabel } from './features/workbench/terminalTabs';
+import type { TerminalTab } from './features/workbench/terminalTabs';
 import { clampAiPanelHeight, clampWorkbenchPanelWidth, constrainWorkbenchWidths, DEFAULT_WORKBENCH_WIDTHS, draggedAiPanelHeight, draggedWorkbenchPanelWidth, MIN_AI_PANEL_HEIGHT, parseWorkbenchWidths, WORKBENCH_PANEL_LIMITS, workbenchPanelMaximum } from './features/workbench/panelSizing';
 import type { WorkbenchPanel, WorkbenchWidths } from './features/workbench/panelSizing';
 import { DEFAULT_DYNAMIC_AGENT_STEPS, MAX_DYNAMIC_AGENT_STEPS, MIN_DYNAMIC_AGENT_STEPS } from './features/ai/dynamicAiAgent';
@@ -83,14 +85,6 @@ function ServerForm({ server, initialFolderId, catalog, t, onClose, onSaved }: {
   </form></Modal>;
 }
 
-interface TerminalTab {
-  id: string;
-  serverId: string;
-  session: SessionSnapshot | null;
-  hostKey: HostKeyChallenge | null;
-  busy: boolean;
-}
-
 interface CatalogDragItem {
   kind: 'folder' | 'server';
   id: string;
@@ -154,8 +148,6 @@ function CatalogViewportMenu({ anchor, className = '', children, ...props }: HTM
   >{children}</div>;
 }
 
-const MAX_TERMINAL_TABS = 8;
-
 function mergeSession(tab: TerminalTab, next: SessionSnapshot): TerminalTab {
   if (tab.session && next.target.generation < tab.session.target.generation) return tab;
   return { ...tab, busy: isConnectingState(next.state), session: { ...next, channelId: next.channelId ?? tab.session?.channelId ?? null } };
@@ -197,6 +189,7 @@ export default function App() {
   const [catalogDragPreview, setCatalogDragPreview] = useState<CatalogDragPreview | null>(null);
   const [catalogSaving, setCatalogSaving] = useState(false);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
+  const terminalLifecycle = useRef(new TerminalTabLifecycle());
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const terminalTabs = useRef<HTMLDivElement>(null);
   const terminalTabsOverflow = useRef<HTMLDivElement>(null);
@@ -536,29 +529,35 @@ export default function App() {
   }, []);
 
   const visibleServers = useMemo(() => { const query = search.trim().toLowerCase(); return catalog.servers.filter((server) => `${server.name} ${server.host}`.toLowerCase().includes(query)); }, [catalog.servers, search]);
-  const automationTargets = useMemo(() => tabs.flatMap((tab) => {
+  const automationTargets = useMemo(() => connectedTabsByServer(tabs).flatMap((tab) => {
     const server = catalog.servers.find((item) => item.id === tab.serverId);
-    return tab.session?.state === 'connected' && server ? [{ server, session: tab.session }] : [];
+    return server && tab.session ? [{ server, session: tab.session }] : [];
   }), [tabs, catalog.servers]);
   const updateTab = (id: string, patch: Partial<TerminalTab>) => setTabs((current) => current.map((tab) => tab.id === id ? { ...tab, ...patch } : tab));
+  const cleanupClosedTab = (id: string) => { void desktop.closeSession(id).catch(() => {}); };
   const connectTab = async (tab: TerminalTab, replace = false) => {
+    if (!terminalLifecycle.current.begin(tab.id)) return;
     updateTab(tab.id, { busy: true });
     setError('');
     try {
       const result: ConnectResult = replace ? await desktop.trustHostKey(tab.serverId, tab.id, true) : await desktop.connect(tab.serverId, tab.id);
+      if (terminalLifecycle.current.isClosed(tab.id)) return;
       setTabs((current) => current.map((item) => {
         if (item.id !== tab.id) return item;
         const merged = result.session ? mergeSession(item, result.session) : { ...item, busy: false };
         return { ...merged, hostKey: result.hostKeyChallenge, busy: false };
       }));
     } catch (reason) {
+      if (terminalLifecycle.current.isClosed(tab.id)) return;
       updateTab(tab.id, { busy: false });
       setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (terminalLifecycle.current.finish(tab.id)) cleanupClosedTab(tab.id);
     }
   };
   const createTabForServer = (server: ServerRecord) => {
     if (tabs.length >= MAX_TERMINAL_TABS || !isDesktop) return;
-    const tab: TerminalTab = { id: crypto.randomUUID(), serverId: server.id, session: null, hostKey: null, busy: true };
+    const tab: TerminalTab = { id: crypto.randomUUID(), serverId: server.id, sequence: nextTerminalSequence(tabs, server.id), session: null, hostKey: null, busy: true };
     setTabs((current) => [...current, tab]);
     setActiveTabId(tab.id);
     void connectTab(tab);
@@ -574,11 +573,12 @@ export default function App() {
   };
   const closeTab = (id: string) => {
     const tab = tabs.find((item) => item.id === id);
-    if (!tab || tab.busy) return;
+    if (!tab) return;
     const remaining = tabs.filter((item) => item.id !== id);
     setTabs(remaining);
+    setTabMenu((current) => current?.id === id ? null : current);
     if (activeTabId === id) setActiveTabId(remaining.at(-1)?.id ?? null);
-    void desktop.closeSession(id).catch(() => {});
+    if (terminalLifecycle.current.close(id)) cleanupClosedTab(id);
   };
   const fillCommand = async (command: string) => {
     if (!session || !connected) throw new Error(t('historyNeedsConnection'));
@@ -597,8 +597,11 @@ export default function App() {
     if (!removed.length) return;
     const remaining = tabs.filter((tab) => !serverIds.has(tab.serverId));
     setTabs(remaining);
+    setTabMenu(null);
     if (activeTab && serverIds.has(activeTab.serverId)) setActiveTabId(remaining.at(-1)?.id ?? null);
-    for (const tab of removed) void desktop.closeSession(tab.id).catch(() => {});
+    for (const tab of removed) {
+      if (terminalLifecycle.current.close(tab.id)) cleanupClosedTab(tab.id);
+    }
   };
   const removeServer = async (server: ServerRecord, confirmed = false) => {
     setServerMenu(null);
@@ -640,9 +643,10 @@ export default function App() {
   };
   const toggleServerConnection = async (server: ServerRecord) => {
     setServerMenu(null);
-    const tab = tabs.find((item) => item.serverId === server.id);
+    const tab = tabs.find((item) => item.serverId === server.id && item.session?.state === 'connected')
+      ?? tabs.find((item) => item.serverId === server.id);
     if (!tab) {
-      createTab();
+      createTabForServer(server);
       return;
     }
     setActiveTabId(tab.id);
@@ -738,14 +742,17 @@ export default function App() {
     }
   };
   const renderServer = (server: ServerRecord, depth: number) => {
-    const tab = tabs.find((item) => item.serverId === server.id);
-    const serverConnected = tab?.session?.state === 'connected';
+    const serverTabs = tabs.filter((item) => item.serverId === server.id);
+    const serverConnected = serverTabs.some((item) => item.session?.state === 'connected');
+    const serverBusy = !serverConnected && serverTabs.some((item) => item.busy);
     return <div key={server.id} className={`catalog-drag-row${catalogDragPreview?.kind === 'server' && catalogDragPreview.id === server.id ? ' catalog-drag-source' : ''}`} data-catalog-server-id={server.id} data-catalog-draggable={catalogDragEnabled}
       onPointerDown={(event) => startCatalogDrag({ kind: 'server', id: server.id }, event)} onPointerMove={updateCatalogDrag} onPointerUp={endCatalogDrag} onPointerCancel={finishCatalogDrag}
       onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setSelectedId(server.id); setFolderMenu(null); setServerMenu({ id: server.id, anchor: { x: event.clientX, y: event.clientY } }); }}>
-      <ServerRow server={server} depth={depth} selected={selectedId === server.id} connected={serverConnected} busy={tab?.busy ?? false} menuOpen={serverMenu?.id === server.id} menuAnchor={serverMenu?.id === server.id ? serverMenu.anchor : null} t={t}
+      <ServerRow server={server} depth={depth} selected={selectedId === server.id} connected={serverConnected} busy={serverBusy} menuOpen={serverMenu?.id === server.id} menuAnchor={serverMenu?.id === server.id ? serverMenu.anchor : null} t={t}
+        newTerminalDisabled={tabs.length >= MAX_TERMINAL_TABS || !isDesktop}
         onSelect={() => { setSelectedId(server.id); setServerMenu(null); }}
         onOpen={() => openServerConnection(server)}
+        onOpenNewTerminal={() => { setSelectedId(server.id); setServerMenu(null); createTabForServer(server); }}
         onToggleMenu={(anchor) => setServerMenu((current) => current?.id === server.id && !anchor ? null : { id: server.id, anchor: anchor ?? current?.anchor ?? { x: 8, y: 8 } })}
         onEdit={() => { setServerMenu(null); setEditing(server); setModal('server'); }}
         onDuplicate={() => void duplicateServer(server)}
@@ -810,6 +817,7 @@ export default function App() {
         <div className="terminal-tabs">
           <div className="terminal-tabs-list" role="tablist" ref={terminalTabs}>{tabs.map((tab) => {
             const server = catalog.servers.find((item) => item.id === tab.serverId);
+            const label = terminalTabLabel(server?.name ?? t('deletedServer'), tabs, tab);
             return <div
               className={`terminal-tab ${tab.id === activeTabId ? 'active' : ''}`}
               key={tab.id}
@@ -822,15 +830,16 @@ export default function App() {
                 setTabOverflowOpen(false);
                 setTabMenu({ id: tab.id, anchor: { x: event.clientX, y: event.clientY } });
               }}
-            ><button className="terminal-tab-name" onClick={() => setActiveTabId(tab.id)}><span className={`status-dot ${tab.session?.state === 'connected' ? 'online' : ''}`} /><span>{server?.name ?? t('deletedServer')}</span></button><button className="icon small" title={t('closeTab')} disabled={tab.busy} onClick={() => closeTab(tab.id)}><X size={11} /></button></div>;
+            ><button className="terminal-tab-name" onClick={() => setActiveTabId(tab.id)}><span className={`status-dot ${tab.session?.state === 'connected' ? 'online' : ''}`} /><span>{label}</span></button><button className="icon small" title={t('closeTab')} onClick={() => closeTab(tab.id)}><X size={11} /></button></div>;
           })}</div>
           {hiddenTabCount > 0 && <div className="terminal-tabs-overflow" ref={terminalTabsOverflow}>
             <button className="terminal-tabs-overflow-button" title={preferences.locale === 'zh' ? '查看全部服务器页签' : 'View all server tabs'} aria-label={preferences.locale === 'zh' ? '查看全部服务器页签' : 'View all server tabs'} aria-expanded={tabOverflowOpen} onClick={() => setTabOverflowOpen((current) => !current)}><ChevronDown size={13} /><span>{tabs.length}</span></button>
             {tabOverflowOpen && <div className="terminal-tabs-overflow-menu" role="menu" aria-label={preferences.locale === 'zh' ? '全部服务器页签' : 'All server tabs'}>{tabs.map((tab) => {
               const server = catalog.servers.find((item) => item.id === tab.serverId);
+              const label = terminalTabLabel(server?.name ?? t('deletedServer'), tabs, tab);
               return <button key={tab.id} role="menuitem" className={tab.id === activeTabId ? 'active' : ''} onClick={() => { setActiveTabId(tab.id); setTabOverflowOpen(false); }}>
                 <span className={`status-dot ${tab.session?.state === 'connected' ? 'online' : ''}`} />
-                <span className="terminal-tabs-overflow-copy"><strong>{server?.name ?? t('deletedServer')}</strong><small>{server ? `${server.username}@${server.host}:${server.port}` : ''}</small></span>
+                <span className="terminal-tabs-overflow-copy"><strong>{label}</strong><small>{server ? `${server.username}@${server.host}:${server.port}` : ''}</small></span>
                 {tab.id === activeTabId && <span className="terminal-tabs-overflow-current">{preferences.locale === 'zh' ? '当前' : 'Current'}</span>}
               </button>;
             })}</div>}
@@ -840,10 +849,12 @@ export default function App() {
         {tabMenu && (() => {
           const tab = tabs.find((item) => item.id === tabMenu.id);
           if (!tab) return null;
+          const server = catalog.servers.find((item) => item.id === tab.serverId);
           return <><button className="context-menu-dismiss" aria-label={t('cancel')} onClick={() => setTabMenu(null)} /><CatalogViewportMenu anchor={tabMenu.anchor} className="server-context-menu tab-context-menu" role="menu" aria-label={t('serverActions')} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
+            <button role="menuitem" disabled={!server || tabs.length >= MAX_TERMINAL_TABS || !isDesktop} onClick={() => { if (!server) return; setTabMenu(null); createTabForServer(server); }}><TerminalSquare size={14} />{t('openAnotherTerminal')}</button>
             <button role="menuitem" disabled={tab.busy} onClick={() => { setTabMenu(null); setActiveTabId(tab.id); void connectTab(tab); }}><RefreshCw size={14} />{tab.busy ? t('connecting') : t('reconnect')}</button>
             <div className="menu-divider" />
-            <button role="menuitem" disabled={tab.busy} onClick={() => { setTabMenu(null); closeTab(tab.id); }}><X size={14} />{t('closeConnection')}</button>
+            <button role="menuitem" onClick={() => { setTabMenu(null); closeTab(tab.id); }}><X size={14} />{t('closeConnection')}</button>
           </CatalogViewportMenu></>;
         })()}
         <div className="terminal-area">{tabs.map((tab) => tab.session?.channelId ? <Terminal key={tab.id} session={tab.session} fontFamily={preferences.terminalFontFamily} fontSize={preferences.terminalFontSize} completionEnabled={preferences.terminalCompletionEnabled} theme={preferences.theme} locale={preferences.locale} active={tab.id === activeTabId} t={t} onFontFamilyChange={(terminalFontFamily) => setPreferences((p) => ({ ...p, terminalFontFamily }))} onFontSizeChange={(terminalFontSize) => setPreferences((p) => ({ ...p, terminalFontSize }))} onCompletionEnabledChange={(terminalCompletionEnabled) => setPreferences((p) => ({ ...p, terminalCompletionEnabled }))} onHistory={() => setHistoryOpen(true)} onReconnect={() => void connectTab(tab)} onSelection={(selectedOutput) => { if (tab.session) updateAiContext(tab.session.target, { selectedOutput }); }} /> : null)}{!session?.channelId && ((busy || isConnectingState(session?.state)) && activeServer ? <ConnectionFeedback serverName={activeServer.name} state={session?.state} t={t} /> : <div className="welcome"><div className="welcome-icon"><TerminalSquare size={30} /></div><h1>{activeTab ? activeServer?.name : t('welcome')}</h1><p>{t('welcomeDetail')}</p>{activeServer && <button className="button primary" disabled={!isDesktop || busy} onClick={() => activeTab ? void connectTab(activeTab) : createTab()}>{busy ? t('connecting') : activeTab ? t('reconnect') : t('connect')}</button>}</div>)}</div>
@@ -895,7 +906,7 @@ export default function App() {
   </main>;
 }
 
-function ServerRow({ server, depth, selected, connected, busy, menuOpen, menuAnchor, t, onSelect, onOpen, onToggleMenu, onEdit, onDuplicate, onCopy, onConnect, onDelete }: { server: ServerRecord; depth: number; selected: boolean; connected: boolean; busy: boolean; menuOpen: boolean; menuAnchor: CatalogMenuAnchor | null; t: (key: MessageKey) => string; onSelect: () => void; onOpen: () => void; onToggleMenu: (anchor?: CatalogMenuAnchor) => void; onEdit: () => void; onDuplicate: () => void; onCopy: () => void; onConnect: () => void; onDelete: () => void }) {
+function ServerRow({ server, depth, selected, connected, busy, menuOpen, menuAnchor, t, newTerminalDisabled, onSelect, onOpen, onOpenNewTerminal, onToggleMenu, onEdit, onDuplicate, onCopy, onConnect, onDelete }: { server: ServerRecord; depth: number; selected: boolean; connected: boolean; busy: boolean; menuOpen: boolean; menuAnchor: CatalogMenuAnchor | null; t: (key: MessageKey) => string; newTerminalDisabled: boolean; onSelect: () => void; onOpen: () => void; onOpenNewTerminal: () => void; onToggleMenu: (anchor?: CatalogMenuAnchor) => void; onEdit: () => void; onDuplicate: () => void; onCopy: () => void; onConnect: () => void; onDelete: () => void }) {
   return <div className={`server-row ${selected ? 'selected' : ''} ${connected ? 'online' : ''}`} onKeyDown={(event) => { if (event.key === 'Escape' && menuOpen) onToggleMenu(); }}>
     <button className="server-main" style={{ paddingLeft: 12 + depth * 14 }} onClick={onSelect} onDoubleClick={onOpen}><span className="status-dot" /><span><strong>{server.name}</strong><small>{server.username}@{server.host}</small></span></button>
     {selected && <button className="icon small server-menu-trigger" title={t('serverActions')} aria-label={t('serverActions')} aria-expanded={menuOpen} onClick={(event) => {
@@ -904,6 +915,7 @@ function ServerRow({ server, depth, selected, connected, busy, menuOpen, menuAnc
       onToggleMenu({ x: rect.right, y: rect.bottom + 3, alignRight: true });
     }}><MoreHorizontal size={15} /></button>}
     {menuOpen && menuAnchor && <><button className="context-menu-dismiss" aria-label={t('cancel')} onClick={() => onToggleMenu()} /><CatalogViewportMenu anchor={menuAnchor} className="server-context-menu" role="menu" aria-label={t('serverActions')} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
+      <button role="menuitem" disabled={newTerminalDisabled} onClick={onOpenNewTerminal}><TerminalSquare size={14} />{t('openNewTerminal')}</button>
       <button role="menuitem" onClick={onEdit}><Settings2 size={14} />{t('edit')}</button>
       <button role="menuitem" onClick={onDuplicate}><Copy size={14} />{t('duplicateServer')}</button>
       <button role="menuitem" onClick={onCopy}><Copy size={14} />{t('copyAddress')}</button>
