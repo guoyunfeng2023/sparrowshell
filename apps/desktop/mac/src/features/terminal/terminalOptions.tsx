@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
 
+// SearchAddon highlights and counts matches through xterm's decoration API.
+export const terminalRuntimeOptions = { allowProposedApi: true, scrollback: 5000 } as const;
+
 export const terminalFonts = [
   { label: 'SF Mono', value: 'SFMono-Regular, Menlo, monospace' },
   { label: '更纱黑体 SC', value: "'Sarasa Mono SC', 'Sarasa Term SC', SFMono-Regular, 'PingFang SC', monospace" },
