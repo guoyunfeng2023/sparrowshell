@@ -99,3 +99,23 @@ body *::-webkit-scrollbar-track,body *::-webkit-scrollbar-corner{background:tran
 body *::-webkit-scrollbar-thumb{border:2px solid transparent;border-radius:8px;background:transparent !important;background-clip:padding-box}
 body .scrollbar-scrolling{scrollbar-color:color-mix(in srgb,var(--muted) 72%,transparent) transparent !important}
 body .scrollbar-scrolling::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--muted) 72%,transparent) !important;background-clip:padding-box}
+
+
+/* Shared delayed tooltips for toolbar icon buttons. */
+.app-tooltip{position:relative}
+.app-tooltip::after{content:attr(data-tooltip);position:absolute;top:calc(100% + 6px);right:0;z-index:1200;max-width:240px;padding:6px 9px;border:1px solid var(--border);border-radius:6px;background:var(--raised);box-shadow:0 8px 24px #0005;color:var(--strong);font-size:10px;font-weight:400;line-height:1.4;letter-spacing:0;text-align:left;white-space:nowrap;opacity:0;visibility:hidden;transform:translateY(-3px);pointer-events:none;transition:opacity .12s ease,transform .12s ease,visibility 0s linear .12s}
+.app-tooltip:hover::after{opacity:1;visibility:visible;transform:translateY(0);transition-delay:.45s}
+.app-tooltip:focus-visible::after{opacity:1;visibility:visible;transform:translateY(0);transition-delay:0s}
+.app-tooltip:disabled::after{display:none}
+.titlebar{z-index:60}
+.terminal-toolbar{position:relative;z-index:50}
+.files-panel>.panel-heading{position:relative;z-index:50}
+
+/* Search the visible terminal and its scrollback without sending keys to SSH. */
+.terminal-search{position:absolute;top:37px;right:12px;z-index:70;display:flex;align-items:center;gap:4px;width:max-content;max-width:calc(100% - 24px);padding:5px;border:1px solid var(--border);border-radius:7px;background:var(--raised);box-shadow:0 10px 30px #0006}
+.terminal-search input{flex:1 1 150px;width:180px;min-width:72px;max-width:240px;height:25px;padding:4px 7px;font-size:11px}
+.terminal-search-results{flex:none;min-width:45px;color:var(--muted);font-size:10px;text-align:center;white-space:nowrap}
+.terminal-search .icon{flex:none}
+.terminal-search-case.active{background:var(--accent-bg);color:var(--accent)}
+@media(max-width:600px){.terminal-search{right:8px;max-width:calc(100% - 16px)}.terminal-search input{width:120px}.terminal-search-results{min-width:38px}}
+@media(prefers-reduced-motion:reduce){.app-tooltip::after{transition:none}.app-tooltip:hover::after{transition-delay:.45s}}
