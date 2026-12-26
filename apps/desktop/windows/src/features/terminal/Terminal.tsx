@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Terminal as Xterm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { Clock3, RotateCcw, Sparkles, Square, Trash2, X } from 'lucide-react';
+import { SearchAddon } from '@xterm/addon-search';
+import { CaseSensitive, ChevronDown, ChevronUp, Clock3, RotateCcw, Search as SearchIcon, Sparkles, Square, Trash2, X } from 'lucide-react';
 import { desktop } from '../../ipc/client';
 import type { Locale, MessageKey } from '../../i18n';
 import type { CommandHistoryEntry, SessionSnapshot } from '../../types';
@@ -11,6 +12,7 @@ import { getCompletionPosition, type CompletionPosition } from './completionPosi
 import { shouldDismissCompletion } from './completionDismissal';
 import { TerminalFontSizeInput, terminalFonts } from './terminalOptions';
 import { getCompletionSelectionIndex, shouldBypassTerminalKeyEvent, shouldSelectCompletionOnPointerMove, terminalCompletionKeyAction, type CompletionPointerPosition } from './terminalKeyboard';
+import { isTerminalSearchShortcut, TERMINAL_SEARCH_DEBOUNCE_MS, terminalRuntimeOptions, terminalSearchDecorations, terminalSearchKeyAction, terminalSearchResultsLabel, type TerminalSearchDirection } from './terminalSearch';
 
 type Translate = (key: MessageKey) => string;
 
@@ -44,6 +46,21 @@ export function Terminal({ session, fontFamily, fontSize, completionEnabled, the
   completionEnabledCurrent.current = completionEnabled;
   const [completionState, setCompletionState] = useState<CompletionState>(emptyCompletion);
   const [completionPosition, setCompletionPosition] = useState<CompletionPosition>({ left: 12, top: 41, maxHeight: 320 });
+  const searchAddon = useRef<SearchAddon | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const searchTimer = useRef<number | null>(null);
+  const searchComposing = useRef(false);
+  const activeCurrent = useRef(active);
+  activeCurrent.current = active;
+  const themeCurrent = useRef(theme);
+  themeCurrent.current = theme;
+  const searchOpenCurrent = useRef(false);
+  const searchQueryCurrent = useRef('');
+  const searchCaseCurrent = useRef(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchResults, setSearchResults] = useState({ resultIndex: -1, resultCount: 0 });
 
   const positionCompletion = () => {
     const container = instance.current;
@@ -98,6 +115,76 @@ export function Terminal({ session, fontFamily, fontSize, completionEnabled, the
 
   const closeCompletion = () => updateCompletion([], '');
 
+  const runSearch = (direction: TerminalSearchDirection = 'next', incremental = false) => {
+    const addon = searchAddon.current;
+    const query = searchQueryCurrent.current;
+    if (!addon) return false;
+    if (!query) {
+      addon.clearDecorations();
+      terminal.current?.clearSelection();
+      setSearchResults({ resultIndex: -1, resultCount: 0 });
+      return false;
+    }
+    const options = {
+      caseSensitive: searchCaseCurrent.current,
+      regex: false,
+      wholeWord: false,
+      incremental,
+      decorations: terminalSearchDecorations(themeCurrent.current),
+    };
+    return direction === 'previous' ? addon.findPrevious(query, options) : addon.findNext(query, options);
+  };
+
+  const closeSearch = (restoreFocus = true) => {
+    if (searchTimer.current !== null) window.clearTimeout(searchTimer.current);
+    searchTimer.current = null;
+    searchOpenCurrent.current = false;
+    searchQueryCurrent.current = '';
+    searchCaseCurrent.current = false;
+    searchComposing.current = false;
+    searchAddon.current?.clearDecorations();
+    terminal.current?.clearSelection();
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchCaseSensitive(false);
+    setSearchResults({ resultIndex: -1, resultCount: 0 });
+    if (restoreFocus) terminal.current?.focus();
+  };
+
+  const openSearch = () => {
+    if (!activeCurrent.current) return;
+    closeCompletion();
+    searchOpenCurrent.current = true;
+    setSearchOpen(true);
+    requestAnimationFrame(() => {
+      searchInput.current?.focus();
+      searchInput.current?.select();
+    });
+  };
+
+  const updateSearchQuery = (value: string) => {
+    searchQueryCurrent.current = value;
+    setSearchQuery(value);
+    if (searchTimer.current !== null) window.clearTimeout(searchTimer.current);
+    searchTimer.current = null;
+    if (!value) {
+      runSearch();
+      return;
+    }
+    if (searchComposing.current) return;
+    searchTimer.current = window.setTimeout(() => {
+      searchTimer.current = null;
+      runSearch('next', true);
+    }, TERMINAL_SEARCH_DEBOUNCE_MS);
+  };
+
+  const toggleSearchCase = () => {
+    const next = !searchCaseCurrent.current;
+    searchCaseCurrent.current = next;
+    setSearchCaseSensitive(next);
+    runSearch('next', true);
+  };
+
   const refreshCompletion = (manual = false) => {
     const line = recorder.current?.snapshot();
     if (!completionEnabledCurrent.current || current.current.state !== 'connected' || terminal.current?.buffer.active.type !== 'normal' || !line?.confident || line.cursor !== line.text.length || (!manual && line.text.trim().length < 2)) {
@@ -129,6 +216,7 @@ export function Terminal({ session, fontFamily, fontSize, completionEnabled, the
     if (previous.target.generation !== session.target.generation || previous.channelId !== session.channelId) {
       recorder.current?.clear();
       closeCompletion();
+      closeSearch(false);
       if (terminal.current) terminal.current.write(`\r\n\u001b[33m[${t('newShellGeneration')} ${session.target.generation}]\u001b[0m\r\n`);
     }
     if (session.state !== 'connected') closeCompletion();
@@ -171,8 +259,22 @@ export function Terminal({ session, fontFamily, fontSize, completionEnabled, the
     if (!host.current) return;
     const lineRecorder = new CommandLineRecorder();
     recorder.current = lineRecorder;
-    const xterm = new Xterm({ fontFamily, fontSize, theme: terminalThemes[theme], cursorBlink: true, scrollback: 5000, allowProposedApi: false });
+    const xterm = new Xterm({ ...terminalRuntimeOptions, fontFamily, fontSize, theme: terminalThemes[theme], cursorBlink: true });
+    const consumeSearchShortcut = (event: KeyboardEvent) => {
+      if (!isTerminalSearchShortcut(event, activeCurrent.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      if (event.type === 'keydown' && !event.repeat) openSearch();
+    };
+    document.addEventListener('keydown', consumeSearchShortcut, true);
+    document.addEventListener('keypress', consumeSearchShortcut, true);
+    document.addEventListener('keyup', consumeSearchShortcut, true);
     xterm.attachCustomKeyEventHandler((event) => {
+      if (isTerminalSearchShortcut(event, activeCurrent.current)) {
+        if (event.type === 'keydown' && !event.repeat) openSearch();
+        return false;
+      }
       const state = completion.current;
       const action = terminalCompletionKeyAction(event, state.items.length > 0, state.selectionActive, completionEnabledCurrent.current);
       if (action === 'ignore') return false;
@@ -189,7 +291,11 @@ export function Terminal({ session, fontFamily, fontSize, completionEnabled, the
       return !shouldBypassTerminalKeyEvent(event);
     });
     const fit = new FitAddon();
+    const search = new SearchAddon({ highlightLimit: 2000 });
     xterm.loadAddon(fit);
+    xterm.loadAddon(search);
+    searchAddon.current = search;
+    const searchResultsListener = search.onDidChangeResults((results) => setSearchResults(results));
     xterm.open(host.current);
     const paste = (event: Event) => {
       const text = (event as CustomEvent<string>).detail;
@@ -242,18 +348,28 @@ export function Terminal({ session, fontFamily, fontSize, completionEnabled, the
       unlisten?.();
       cancelAnimationFrame(frame);
       input.dispose();
+      searchResultsListener.dispose();
       resize.disconnect();
+      document.removeEventListener('keydown', consumeSearchShortcut, true);
+      document.removeEventListener('keypress', consumeSearchShortcut, true);
+      document.removeEventListener('keyup', consumeSearchShortcut, true);
+      if (searchTimer.current !== null) window.clearTimeout(searchTimer.current);
+      searchTimer.current = null;
       host.current?.removeEventListener('sparrowshell-terminal-paste', paste);
       xterm.dispose();
       terminal.current = null;
       fitAddon.current = null;
+      searchAddon.current = null;
       recorder.current = null;
       completion.current = emptyCompletion;
     };
   }, []);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      closeSearch(false);
+      return;
+    }
     const frame = requestAnimationFrame(() => {
       const xterm = terminal.current;
       if (!xterm || !fitAddon.current || !host.current || host.current.clientWidth === 0) return;
@@ -281,6 +397,7 @@ export function Terminal({ session, fontFamily, fontSize, completionEnabled, the
 
   useEffect(() => {
     if (terminal.current) terminal.current.options.theme = terminalThemes[theme];
+    if (searchOpenCurrent.current && searchQueryCurrent.current) runSearch('next', true);
   }, [theme]);
 
   useLayoutEffect(() => {
@@ -292,8 +409,24 @@ export function Terminal({ session, fontFamily, fontSize, completionEnabled, the
   }, [completionState.selected]);
 
   return <section className="terminal-instance" ref={instance} style={{ display: active ? 'flex' : 'none' }} aria-hidden={!active}>
-    <div className="terminal-toolbar"><button className={`terminal-completion-toggle ${completionEnabled ? 'active' : ''}`} title={`${t(completionEnabled ? 'disableCompletion' : 'enableCompletion')} · Ctrl + Space\n${t('completionSources')}`} aria-label={t(completionEnabled ? 'disableCompletion' : 'enableCompletion')} aria-pressed={completionEnabled} disabled={!active} onClick={() => { onCompletionEnabledChange(!completionEnabled); if (completionEnabled) closeCompletion(); terminal.current?.focus(); }}>{t(completionEnabled ? 'disableCompletion' : 'enableCompletion')}</button><select className="terminal-font-select" title={t('terminalFont')} aria-label={t('terminalFont')} value={fontFamily} disabled={!active} onChange={(event) => onFontFamilyChange(event.target.value)}>{terminalFonts.map((font) => <option key={font.label} value={font.value}>{font.label}</option>)}</select><TerminalFontSizeInput value={fontSize} onChange={onFontSizeChange} className="terminal-font-size" aria-label={t('fontSize')} /><span className="encoding">UTF-8</span><button className="icon small" title={t('interruptCommand')} aria-label={t('interruptCommand')} disabled={!active || session.state !== 'connected'} onClick={() => { const target = current.current.target; void desktop.terminalWrite(target.sessionId, target.generation, [3]).catch(() => {}); recorder.current?.clear(); closeCompletion(); terminal.current?.focus(); }}><Square size={13} /></button><button className="icon small" title={t('commandHistory')} aria-label={t('commandHistory')} disabled={!active} onClick={onHistory}><Clock3 size={14} /></button><button className="icon small" title={t('reconnect')} aria-label={t('reconnect')} disabled={!active} onClick={onReconnect}><RotateCcw size={14} /></button><button className="icon small" title={t('clearTerminal')} aria-label={t('clearTerminal')} disabled={!active} onClick={() => terminal.current?.clear()}><Trash2 size={14} /></button></div>
+    <div className="terminal-toolbar"><button className={`terminal-completion-toggle ${completionEnabled ? 'active' : ''}`} title={`${t(completionEnabled ? 'disableCompletion' : 'enableCompletion')} · Ctrl + Space\n${t('completionSources')}`} aria-label={t(completionEnabled ? 'disableCompletion' : 'enableCompletion')} aria-pressed={completionEnabled} disabled={!active} onClick={() => { onCompletionEnabledChange(!completionEnabled); if (completionEnabled) closeCompletion(); terminal.current?.focus(); }}>{t(completionEnabled ? 'disableCompletion' : 'enableCompletion')}</button><select className="terminal-font-select" title={t('terminalFont')} aria-label={t('terminalFont')} value={fontFamily} disabled={!active} onChange={(event) => onFontFamilyChange(event.target.value)}>{terminalFonts.map((font) => <option key={font.label} value={font.value}>{font.label}</option>)}</select><TerminalFontSizeInput value={fontSize} onChange={onFontSizeChange} className="terminal-font-size" aria-label={t('fontSize')} /><span className="encoding">UTF-8</span><button className="icon small app-tooltip" data-tooltip={t('interruptCommand')} aria-label={t('interruptCommand')} disabled={!active || session.state !== 'connected'} onClick={() => { const target = current.current.target; void desktop.terminalWrite(target.sessionId, target.generation, [3]).catch(() => {}); recorder.current?.clear(); closeCompletion(); terminal.current?.focus(); }}><Square size={13} /></button><button className="icon small app-tooltip" data-tooltip={`${t('terminalSearch')} · Ctrl + F`} aria-label={t('terminalSearch')} disabled={!active} onClick={openSearch}><SearchIcon size={14} /></button><button className="icon small app-tooltip" data-tooltip={t('commandHistory')} aria-label={t('commandHistory')} disabled={!active} onClick={onHistory}><Clock3 size={14} /></button><button className="icon small app-tooltip" data-tooltip={t('reconnect')} aria-label={t('reconnect')} disabled={!active} onClick={() => { closeSearch(false); onReconnect(); }}><RotateCcw size={14} /></button><button className="icon small app-tooltip" data-tooltip={t('clearTerminal')} aria-label={t('clearTerminal')} disabled={!active} onClick={() => { closeSearch(false); terminal.current?.clear(); onSelection(''); terminal.current?.focus(); }}><Trash2 size={14} /></button></div>
     <div className="terminal-canvas" ref={host} aria-label="SSH terminal" />
+    {active && searchOpen && <section className="terminal-search" role="search" aria-label={t('terminalSearch')}>
+      <SearchIcon size={13} />
+      <input ref={searchInput} value={searchQuery} placeholder={t('terminalSearch')} aria-label={t('terminalSearch')} autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={(event) => updateSearchQuery(event.target.value)} onCompositionStart={() => { searchComposing.current = true; if (searchTimer.current !== null) window.clearTimeout(searchTimer.current); }} onCompositionEnd={() => { searchComposing.current = false; updateSearchQuery(searchQueryCurrent.current); }} onKeyDown={(event) => {
+        const action = terminalSearchKeyAction(event.nativeEvent, searchComposing.current);
+        if (!action) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (action === 'close') closeSearch();
+        else runSearch(action);
+      }} />
+      <span className="terminal-search-results" aria-live="polite">{terminalSearchResultsLabel(searchResults.resultIndex, searchResults.resultCount)}</span>
+      <button className="icon small" aria-label={t('previousMatch')} onMouseDown={(event) => event.preventDefault()} onClick={() => runSearch('previous')}><ChevronUp size={14} /></button>
+      <button className="icon small" aria-label={t('nextMatch')} onMouseDown={(event) => event.preventDefault()} onClick={() => runSearch('next')}><ChevronDown size={14} /></button>
+      <button className={`icon small app-tooltip terminal-search-case ${searchCaseSensitive ? 'active' : ''}`} data-tooltip={t('caseSensitive')} aria-label={t('caseSensitive')} aria-pressed={searchCaseSensitive} onMouseDown={(event) => event.preventDefault()} onClick={toggleSearchCase}><CaseSensitive size={15} /></button>
+      <button className="icon small" aria-label={t('close')} onMouseDown={(event) => event.preventDefault()} onClick={() => closeSearch()}><X size={14} /></button>
+    </section>}
     {active && completionEnabled && completionState.items.length > 0 && <section className="terminal-completion" ref={completionPanel} style={{ left: completionPosition.left, top: completionPosition.top, maxHeight: completionPosition.maxHeight }} aria-label={t('smartCompletion')}>
       <header><span><Sparkles size={13} />{t('smartCompletion')}</span><kbd>Ctrl + Space</kbd><button className="icon small" aria-label={t('close')} onMouseDown={(event) => event.preventDefault()} onClick={() => { closeCompletion(); terminal.current?.focus(); }}><X size={13} /></button></header>
       <div className="terminal-completion-list" role="listbox" ref={completionList}>{completionState.items.map((item, index) => <button type="button" role="option" aria-selected={completionState.selectionActive && index === completionState.selected} className={completionState.selectionActive && index === completionState.selected ? 'selected' : ''} key={`${item.source}:${item.command}`} onMouseDown={(event) => event.preventDefault()} onMouseEnter={(event) => trackCompletionPointer({ x: event.clientX, y: event.clientY })} onMouseMove={(event) => selectCompletionFromPointer(index, { x: event.clientX, y: event.clientY })} onClick={() => applyCompletion(index)}>
